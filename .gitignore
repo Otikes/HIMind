@@ -1,0 +1,68 @@
+node_modules/
+dist/
+out/
+output/
+release/
+coverage/
+.cache/
+.eslintcache
+*.tsbuildinfo
+
+# Logs
+logs/
+debug-logs/
+*.log
+*.log.*
+debug.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+electron-debug.log*
+
+# Debug screenshots and generated images
+screenshots/
+debug-screenshots/
+ai-debug-screenshots/
+generated-images/
+screenshot-*.png
+*-screenshot.png
+test-screenshot*.png
+test-screenshot.png
+
+# Local runtime data
+ZoStar-Flux-data/
+*.sqlite
+*.sqlite-*
+*.sqlite.bak-*
+*.db
+*.db-*
+
+# Local assistant and browser-tool state
+.claude/
+.codex/
+.playwright-cli/
+
+# Temporary debug artifacts
+.codex-*.patch
+codex_patch_test.diff
+quote-test*.json
+
+# Local documents and config
+.local/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# OS and editor generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+.idea/
+.vs/

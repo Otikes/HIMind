@@ -7,6 +7,7 @@ export type ModelServiceKind = (typeof MODEL_SERVICE_KINDS)[number]
 export type TextCompatibleProtocolSetting =
   | 'auto'
   | 'openai-chat'
+  | 'openai-responses'
   | 'anthropic-messages'
   | 'gemini-generate-content'
 export type ModelServiceProtocolSetting =
@@ -33,6 +34,7 @@ export interface ModelServiceConfig {
   vendor: string
   apiKey: string
   baseURL: string
+  useFullEndpoint: boolean
   protocol: ModelServiceProtocolSetting
   authMode: ModelServiceAuthModeSetting
   defaultModel: string
@@ -77,8 +79,29 @@ export interface InstalledProviderInfo {
   installedAt: string
 }
 
+export interface CoordinatePointConfig {
+  x: string
+  y: string
+}
+
+export interface CoordinateQuadConfig {
+  topLeft: CoordinatePointConfig
+  topRight: CoordinatePointConfig
+  bottomRight: CoordinatePointConfig
+  bottomLeft: CoordinatePointConfig
+}
+
+export interface CoordinateConfig {
+  chatCoordinate: CoordinatePointConfig
+  contactsCoordinate: CoordinatePointConfig
+  chatListArea: CoordinateQuadConfig
+  chatContentArea: CoordinateQuadConfig
+  outputArea: CoordinateQuadConfig
+}
+
 export interface GeneralConfig {
   dataRootDirectory: string
+  coordinateConfig: CoordinateConfig
 }
 
 export interface AppSettings {
@@ -89,6 +112,7 @@ export interface AppSettings {
     apiKey: string
     model: string
     baseURL: string
+    useFullEndpoint: boolean
     protocol: TextCompatibleProtocolSetting
     authMode: ModelServiceAuthModeSetting
   }
@@ -150,6 +174,7 @@ export function createDefaultModelServiceConfig(
     vendor: overrides.vendor || '',
     apiKey: overrides.apiKey || '',
     baseURL: overrides.baseURL || '',
+    useFullEndpoint: Boolean(overrides.useFullEndpoint),
     protocol: overrides.protocol || 'auto',
     authMode: overrides.authMode || 'auto',
     defaultModel,
@@ -189,11 +214,44 @@ export function createDefaultRoleConfig(): RoleConfig {
   }
 }
 
+export function createDefaultCoordinatePointConfig(
+  overrides: Partial<CoordinatePointConfig> = {}
+): CoordinatePointConfig {
+  return {
+    x: String(overrides.x || '').trim(),
+    y: String(overrides.y || '').trim()
+  }
+}
+
+export function createDefaultCoordinateQuadConfig(
+  overrides: Partial<CoordinateQuadConfig> = {}
+): CoordinateQuadConfig {
+  return {
+    topLeft: createDefaultCoordinatePointConfig(overrides.topLeft),
+    topRight: createDefaultCoordinatePointConfig(overrides.topRight),
+    bottomRight: createDefaultCoordinatePointConfig(overrides.bottomRight),
+    bottomLeft: createDefaultCoordinatePointConfig(overrides.bottomLeft)
+  }
+}
+
+export function createDefaultCoordinateConfig(
+  overrides: Partial<CoordinateConfig> = {}
+): CoordinateConfig {
+  return {
+    chatCoordinate: createDefaultCoordinatePointConfig(overrides.chatCoordinate),
+    contactsCoordinate: createDefaultCoordinatePointConfig(overrides.contactsCoordinate),
+    chatListArea: createDefaultCoordinateQuadConfig(overrides.chatListArea),
+    chatContentArea: createDefaultCoordinateQuadConfig(overrides.chatContentArea),
+    outputArea: createDefaultCoordinateQuadConfig(overrides.outputArea)
+  }
+}
+
 export function createDefaultGeneralConfig(
   overrides: Partial<GeneralConfig> = {}
 ): GeneralConfig {
   return {
-    dataRootDirectory: String(overrides.dataRootDirectory || '').trim()
+    dataRootDirectory: String(overrides.dataRootDirectory || '').trim(),
+    coordinateConfig: createDefaultCoordinateConfig(overrides.coordinateConfig)
   }
 }
 
@@ -206,6 +264,7 @@ export function createDefaultAppSettings(): AppSettings {
       apiKey: '',
       model: DEFAULT_MODEL_NAME,
       baseURL: DEFAULT_SERVICE_BASE_URL,
+      useFullEndpoint: false,
       protocol: 'auto',
       authMode: 'auto'
     },

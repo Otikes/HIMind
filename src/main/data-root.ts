@@ -23,7 +23,7 @@ export interface DataRootMigrationPreview {
 }
 
 const CONFIG_FILE_NAME = 'data-root.json'
-const DEFAULT_DATA_ROOT_DIRECTORY_NAME = 'ZoStar-Flux-data'
+const DEFAULT_DATA_ROOT_DIRECTORY_NAME = 'HIMind-data'
 
 export function getResolvedDataRootDirectory(): string {
   const configured = readConfiguredDataRootDirectory()
@@ -40,7 +40,7 @@ export function getDataRootInfo(): DataRootInfo {
 }
 
 export function setConfiguredDataRootDirectory(input: string): DataRootInfo {
-  const dataRootDirectory = path.resolve(String(input || '').trim())
+  const dataRootDirectory = resolveDataRootDirectoryInput(input)
   mkdirSync(dataRootDirectory, { recursive: true })
 
   const configPath = getConfigFilePath()
@@ -75,7 +75,7 @@ export async function pickDataRootDirectory(
     return {
       success: true,
       canceled: false,
-      info: setConfiguredDataRootDirectory(result.filePaths[0])
+      info: buildDataRootInfo(resolveDataRootDirectoryInput(result.filePaths[0]))
     }
   } catch (error) {
     return {
@@ -92,9 +92,11 @@ export async function openDataRootDirectory(): Promise<{ success: boolean; error
   return error ? { success: false, error } : { success: true }
 }
 
-export async function previewDataRootMigration(targetDirectory: string): Promise<DataRootMigrationPreview> {
+export async function previewDataRootMigration(
+  targetDirectory: string
+): Promise<DataRootMigrationPreview> {
   const source = getDataRootInfo()
-  const target = buildDataRootInfo(path.resolve(String(targetDirectory || '').trim()))
+  const target = buildDataRootInfo(resolveDataRootDirectoryInput(targetDirectory))
 
   if (samePath(source.dataRootDirectory, target.dataRootDirectory)) {
     return {
@@ -139,6 +141,9 @@ export async function migrateDataRootContents(from: DataRootInfo, to: DataRootIn
     if (!(await pathExists(sourcePath))) {
       continue
     }
+    if (await pathExists(targetPath)) {
+      throw new Error(`目标目录已存在，无法安全迁移: ${targetPath}`)
+    }
 
     mkdirSync(path.dirname(targetPath), { recursive: true })
     await cp(sourcePath, targetPath, {
@@ -159,6 +164,15 @@ function buildDataRootInfo(dataRootDirectory: string): DataRootInfo {
   }
 }
 
+function resolveDataRootDirectoryInput(input: string): string {
+  const trimmed = String(input || '').trim()
+  if (!trimmed) {
+    throw new Error('主目录不能为空')
+  }
+
+  return path.resolve(trimmed)
+}
+
 function readConfiguredDataRootDirectory(): string {
   try {
     const content = readFileSync(getConfigFilePath(), 'utf8')
@@ -174,7 +188,10 @@ function getConfigFilePath(): string {
 }
 
 function getDefaultDataRootDirectory(): string {
-  const preferredDirectory = path.join(getDefaultDataRootBaseDirectory(), DEFAULT_DATA_ROOT_DIRECTORY_NAME)
+  const preferredDirectory = path.join(
+    getDefaultDataRootBaseDirectory(),
+    DEFAULT_DATA_ROOT_DIRECTORY_NAME
+  )
 
   try {
     mkdirSync(preferredDirectory, { recursive: true })
@@ -208,5 +225,10 @@ async function pathExists(targetPath: string): Promise<boolean> {
 }
 
 function samePath(left: string, right: string): boolean {
-  return path.resolve(left) === path.resolve(right)
+  return normalizePathForComparison(left) === normalizePathForComparison(right)
+}
+
+function normalizePathForComparison(targetPath: string): string {
+  const resolved = path.resolve(targetPath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }

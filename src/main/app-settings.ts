@@ -2,8 +2,14 @@ import {
   AppSettings,
   AppSettingsPatch,
   CharacterProfile,
+  CoordinateConfig,
+  CoordinatePointConfig,
+  CoordinateQuadConfig,
   createDefaultAppSettings,
   createDefaultCharacterProfile,
+  createDefaultCoordinateConfig,
+  createDefaultCoordinatePointConfig,
+  createDefaultCoordinateQuadConfig,
   createDefaultGeneralConfig,
   createDefaultModelServiceConfig,
   createDefaultRoleConfig,
@@ -23,6 +29,9 @@ import {
 export {
   createDefaultAppSettings,
   createDefaultCharacterProfile,
+  createDefaultCoordinateConfig,
+  createDefaultCoordinatePointConfig,
+  createDefaultCoordinateQuadConfig,
   createDefaultGeneralConfig,
   createDefaultModelServiceConfig,
   createDefaultRoleConfig,
@@ -35,6 +44,9 @@ export type {
   AppSettings,
   AppSettingsPatch,
   CharacterProfile,
+  CoordinateConfig,
+  CoordinatePointConfig,
+  CoordinateQuadConfig,
   GeneralConfig,
   ModelServiceAuthModeSetting,
   ModelServiceConfig,
@@ -48,6 +60,7 @@ export type {
 const TEXT_PROTOCOL_OPTIONS = new Set<TextCompatibleProtocolSetting>([
   'auto',
   'openai-chat',
+  'openai-responses',
   'anthropic-messages',
   'gemini-generate-content'
 ])
@@ -76,10 +89,7 @@ export function mergeSettings(current: AppSettings, patch: AppSettingsPatch): Ap
   const next = {
     ...current,
     ...patch,
-    general: {
-      ...current.general,
-      ...(patch.general || {})
-    },
+    general: mergeGeneralConfig(current.general, patch.general),
     vision: {
       ...current.vision,
       ...(patch.vision || {})
@@ -116,6 +126,7 @@ export function normalizeSettings(raw: unknown): AppSettings {
     vendor: 'Builtin Example',
     baseURL: DEFAULT_SERVICE_BASE_URL,
     apiKey: oldApiKey,
+    useFullEndpoint: readBoolean(rawVision.useFullEndpoint, false),
     protocol: normalizeTextCompatibleProtocol(rawVision.protocol),
     authMode: normalizeAuthMode(rawVision.authMode),
     defaultModel: readString(rawVision.model, oldModel || DEFAULT_MODEL_NAME),
@@ -150,6 +161,7 @@ export function normalizeSettings(raw: unknown): AppSettings {
       apiKey: modelServices.vision.apiKey,
       model: modelServices.vision.defaultModel || DEFAULT_MODEL_NAME,
       baseURL: modelServices.vision.baseURL || DEFAULT_SERVICE_BASE_URL,
+      useFullEndpoint: modelServices.vision.useFullEndpoint,
       protocol: normalizeTextCompatibleProtocol(modelServices.vision.protocol),
       authMode: modelServices.vision.authMode
     },
@@ -171,6 +183,75 @@ function normalizeGeneralConfig(raw: unknown) {
   return createDefaultGeneralConfig(asObject(raw))
 }
 
+function mergeGeneralConfig(
+  current: AppSettings['general'],
+  patch?: AppSettingsPatch['general']
+): AppSettings['general'] {
+  if (!patch) {
+    return current
+  }
+
+  return createDefaultGeneralConfig({
+    ...current,
+    ...patch,
+    coordinateConfig: mergeCoordinateConfig(current.coordinateConfig, patch.coordinateConfig)
+  })
+}
+
+function mergeCoordinateConfig(
+  current: CoordinateConfig,
+  patch?: Partial<CoordinateConfig>
+): CoordinateConfig {
+  if (!patch) {
+    return current
+  }
+
+  return createDefaultCoordinateConfig({
+    ...current,
+    ...patch,
+    chatCoordinate: mergeCoordinatePointConfig(current.chatCoordinate, patch.chatCoordinate),
+    contactsCoordinate: mergeCoordinatePointConfig(
+      current.contactsCoordinate,
+      patch.contactsCoordinate
+    ),
+    chatListArea: mergeCoordinateQuadConfig(current.chatListArea, patch.chatListArea),
+    chatContentArea: mergeCoordinateQuadConfig(current.chatContentArea, patch.chatContentArea),
+    outputArea: mergeCoordinateQuadConfig(current.outputArea, patch.outputArea)
+  })
+}
+
+function mergeCoordinateQuadConfig(
+  current: CoordinateQuadConfig,
+  patch?: Partial<CoordinateQuadConfig>
+): CoordinateQuadConfig {
+  if (!patch) {
+    return current
+  }
+
+  return createDefaultCoordinateQuadConfig({
+    ...current,
+    ...patch,
+    topLeft: mergeCoordinatePointConfig(current.topLeft, patch.topLeft),
+    topRight: mergeCoordinatePointConfig(current.topRight, patch.topRight),
+    bottomRight: mergeCoordinatePointConfig(current.bottomRight, patch.bottomRight),
+    bottomLeft: mergeCoordinatePointConfig(current.bottomLeft, patch.bottomLeft)
+  })
+}
+
+function mergeCoordinatePointConfig(
+  current: CoordinatePointConfig,
+  patch?: Partial<CoordinatePointConfig>
+): CoordinatePointConfig {
+  if (!patch) {
+    return current
+  }
+
+  return createDefaultCoordinatePointConfig({
+    ...current,
+    ...patch
+  })
+}
+
 export function inheritModelServiceConfig(
   config: ModelServiceConfig,
   fallback: ModelServiceConfig
@@ -180,6 +261,7 @@ export function inheritModelServiceConfig(
     vendor: config.vendor || fallback.vendor,
     apiKey: config.apiKey || fallback.apiKey,
     baseURL: config.baseURL || fallback.baseURL,
+    useFullEndpoint: config.useFullEndpoint,
     protocol: config.protocol || fallback.protocol,
     authMode: config.authMode || fallback.authMode,
     defaultModel: config.defaultModel || fallback.defaultModel,
@@ -263,6 +345,7 @@ function normalizeModelServiceConfig(
   const rawVendor = readString(raw.vendor, fallback.vendor)
   const rawApiKey = readString(raw.apiKey, fallback.apiKey)
   const rawBaseURL = readString(raw.baseURL, fallback.baseURL)
+  const useFullEndpoint = readBoolean(raw.useFullEndpoint, fallback.useFullEndpoint)
   const defaultModel = readString(raw.defaultModel, readString(raw.model, fallback.defaultModel))
   const models = normalizeStringList(raw.models, defaultModel, fallback.models)
   const modelDisplayNames = normalizeModelDisplayNames(
@@ -282,6 +365,7 @@ function normalizeModelServiceConfig(
     vendor: migratedLegacyDefaults ? fallback.vendor : rawVendor,
     apiKey: rawApiKey,
     baseURL: migratedLegacyDefaults ? fallback.baseURL : rawBaseURL,
+    useFullEndpoint,
     protocol: normalizeProtocol(kind, raw.protocol ?? fallback.protocol),
     authMode: normalizeAuthMode(raw.authMode ?? fallback.authMode),
     defaultModel: migratedLegacyDefaults ? fallback.defaultModel : defaultModel,

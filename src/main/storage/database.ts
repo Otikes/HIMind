@@ -3,7 +3,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 const CURRENT_SCHEMA_VERSION = 3
-const DATABASE_FILE_NAME = 'zostar-flux.sqlite'
+const DATABASE_FILE_NAME = 'himind.sqlite'
 
 export class SqliteDatabase {
   readonly databasePath: string
@@ -87,10 +87,12 @@ export class SqliteDatabase {
     }
 
     if (currentVersion >= 1 && currentVersion < 2) {
-      this.connection.exec(`
-        ALTER TABLE runtime_logs
-        ADD COLUMN scope TEXT NOT NULL DEFAULT 'runtime';
-      `)
+      if (!this.columnExists('runtime_logs', 'scope')) {
+        this.connection.exec(`
+          ALTER TABLE runtime_logs
+          ADD COLUMN scope TEXT NOT NULL DEFAULT 'runtime';
+        `)
+      }
     }
 
     if (currentVersion < 3) {
@@ -105,5 +107,12 @@ export class SqliteDatabase {
     }
 
     this.connection.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`)
+  }
+
+  private columnExists(tableName: string, columnName: string): boolean {
+    const rows = this.connection.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+      name?: string
+    }>
+    return rows.some((row) => row.name === columnName)
   }
 }

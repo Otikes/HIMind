@@ -8,6 +8,11 @@ import { AIClient } from '../ai-client'
 import { AppType } from './types'
 import { captureWechatWindow } from './screenshot-utils'
 import { getWindowInfo, getWindowInfoSync } from './window-utils'
+import type {
+  CoordinateConfig,
+  CoordinatePointConfig,
+  CoordinateQuadConfig
+} from '../../shared/app-settings'
 
 const IS_WINDOWS = process.platform === 'win32'
 
@@ -38,11 +43,21 @@ export interface LayoutCache {
   appType: AppType
 }
 
+export interface ResolvedManualCoordinateLayout {
+  chatEntranceArea: LayoutAreaItem | null
+  contactsEntryArea: LayoutAreaItem | null
+  chatListArea: LayoutAreaItem | null
+  chatContentArea: LayoutAreaItem | null
+  outputArea: LayoutAreaItem | null
+}
+
 // ── 布局缓存（内存） ──
 
 const layoutCacheMemory = new Map<AppType, LayoutCache>()
+const manualCoordinateConfigMemory = new Map<AppType, CoordinateConfig | null>()
 
 const MIN_BBOX_SIZE = 8
+const MANUAL_POINT_RADIUS = 22
 
 export function getLayoutCache(appType: AppType): LayoutCache | null {
   return layoutCacheMemory.get(appType) || null
@@ -54,6 +69,14 @@ export function setLayoutCache(appType: AppType, cache: LayoutCache): void {
 
 export function clearLayoutCache(appType: AppType): void {
   layoutCacheMemory.delete(appType)
+}
+
+export function setManualCoordinateConfig(appType: AppType, config: CoordinateConfig | null): void {
+  manualCoordinateConfigMemory.set(appType, hasMeaningfulCoordinateConfig(config) ? config : null)
+}
+
+export function getManualCoordinateConfig(appType: AppType): CoordinateConfig | null {
+  return manualCoordinateConfigMemory.get(appType) || null
 }
 
 function normalizeBBox(bbox: BBox): BBox {
@@ -70,6 +93,18 @@ function normalizePoint(point: Point): Point {
   const x = Math.max(0, Math.min(1000, Math.round(rawX)))
   const y = Math.max(0, Math.min(1000, Math.round(rawY)))
   return [x, y]
+}
+
+function screenPointToNormalizedPoint(
+  point: { x: number; y: number },
+  bounds: { x: number; y: number; width: number; height: number },
+  scaleFactor: number
+): Point {
+  const logicalX = IS_WINDOWS ? point.x / scaleFactor - bounds.x : point.x - bounds.x
+  const logicalY = IS_WINDOWS ? point.y / scaleFactor - bounds.y : point.y - bounds.y
+  const normalizedX = (logicalX / Math.max(1, bounds.width)) * 1000
+  const normalizedY = (logicalY / Math.max(1, bounds.height)) * 1000
+  return normalizePoint([normalizedX, normalizedY])
 }
 
 export function isMeaningfulBBox(
@@ -168,9 +203,8 @@ export function parsePoints(text: string): Point[] {
  * 归一化 bbox (0-1000) → 屏幕绝对坐标（中心点）
  *
  * 关键平台差异：
- * - macOS: robotjs 用逻辑像素坐标
- * - Windows: Win32/robotjs 点击使用物理像素坐标；当前窗口查询返回的是逻辑像素，
- *   所以动作坐标需要乘 display.scaleFactor。截图裁剪仍使用逻辑坐标。
+ * - macOS: RobotJS 使用逻辑像素坐标
+ * - Windows: 对齐 sightflow-desktop-agent，RobotJS 动作坐标使用物理像素坐标
  */
 export function bboxToScreenCoords(
   bbox: BBox,
@@ -190,7 +224,6 @@ export function bboxToScreenCoords(
     ]
   }
 
-  // macOS: robotjs 用逻辑像素
   const screenX = Math.round(bounds.x + logicalX)
   const screenY = Math.round(bounds.y + logicalY)
   return [screenX, screenY]
@@ -204,12 +237,14 @@ export function pointToScreenCoords(
   const [x, y] = normalizePoint(point)
   const logicalX = (x / 1000) * bounds.width
   const logicalY = (y / 1000) * bounds.height
+
   if (IS_WINDOWS) {
     return [
       Math.round((bounds.x + logicalX) * scaleFactor),
       Math.round((bounds.y + logicalY) * scaleFactor)
     ]
   }
+
   return [Math.round(bounds.x + logicalX), Math.round(bounds.y + logicalY)]
 }
 
@@ -234,6 +269,171 @@ function refreshLayoutAreaItem(
   }
 
   return createLayoutAreaItem(item.bbox, bounds, scaleFactor)
+}
+
+function hasMeaningfulCoordinateConfig(config: CoordinateConfig | null | undefined): boolean {
+  if (!config) {
+    return false
+  }
+
+  return (
+    hasCoordinatePoint(config.chatCoordinate) ||
+    hasCoordinatePoint(config.contactsCoordinate) ||
+    hasCoordinateQuad(config.chatListArea) ||
+    hasCoordinateQuad(config.chatContentArea) ||
+    hasCoordinateQuad(config.outputArea)
+  )
+}
+
+function hasCoordinatePoint(point: CoordinatePointConfig | null | undefined): boolean {
+  return parseCoordinateNumber(point?.x) !== null && parseCoordinateNumber(point?.y) !== null
+}
+
+function hasCoordinateQuad(quad: CoordinateQuadConfig | null | undefined): boolean {
+  if (!quad) {
+    return false
+  }
+
+  return (
+    hasCoordinatePoint(quad.topLeft) &&
+    hasCoordinatePoint(quad.topRight) &&
+    hasCoordinatePoint(quad.bottomRight) &&
+    hasCoordinatePoint(quad.bottomLeft)
+  )
+}
+
+function parseCoordinateNumber(value: unknown): number | null {
+  const normalized = String(value ?? '').trim()
+  if (!normalized) {
+    return null
+  }
+
+  const parsed = Number(normalized)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function resolveCoordinatePoint(
+  point: CoordinatePointConfig | null | undefined
+): { x: number; y: number } | null {
+  const x = parseCoordinateNumber(point?.x)
+  const y = parseCoordinateNumber(point?.y)
+  if (x === null || y === null) {
+    return null
+  }
+
+  return { x, y }
+}
+
+function createManualPointAreaItem(
+  point: CoordinatePointConfig | null | undefined,
+  bounds: { x: number; y: number; width: number; height: number },
+  scaleFactor: number
+): LayoutAreaItem | null {
+  const screenPoint = resolveCoordinatePoint(point)
+  if (!screenPoint) {
+    return null
+  }
+
+  const normalizedPoint = screenPointToNormalizedPoint(screenPoint, bounds, scaleFactor)
+  const bbox = normalizeBBox([
+    normalizedPoint[0] - MANUAL_POINT_RADIUS,
+    normalizedPoint[1] - MANUAL_POINT_RADIUS,
+    normalizedPoint[0] + MANUAL_POINT_RADIUS,
+    normalizedPoint[1] + MANUAL_POINT_RADIUS
+  ])
+
+  return {
+    bbox,
+    coordinates: [Math.round(screenPoint.x), Math.round(screenPoint.y)]
+  }
+}
+
+function createManualQuadAreaItem(
+  quad: CoordinateQuadConfig | null | undefined,
+  bounds: { x: number; y: number; width: number; height: number },
+  scaleFactor: number
+): LayoutAreaItem | null {
+  if (!quad || !hasCoordinateQuad(quad)) {
+    return null
+  }
+
+  const points = [quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft]
+    .map((point) => resolveCoordinatePoint(point))
+    .filter(Boolean) as Array<{ x: number; y: number }>
+
+  if (points.length !== 4) {
+    return null
+  }
+
+  const normalizedPoints = points.map((point) =>
+    screenPointToNormalizedPoint(point, bounds, scaleFactor)
+  )
+  const xs = normalizedPoints.map((point) => point[0])
+  const ys = normalizedPoints.map((point) => point[1])
+  const bbox = normalizeBBox([
+    Math.min(...xs),
+    Math.min(...ys),
+    Math.max(...xs),
+    Math.max(...ys)
+  ])
+
+  return createLayoutAreaItem(bbox, bounds, scaleFactor)
+}
+
+export function getResolvedManualCoordinateLayoutSync(
+  appType: AppType
+): ResolvedManualCoordinateLayout | null {
+  const config = getManualCoordinateConfig(appType)
+  const windowInfo = getWindowInfoSync(appType)
+  if (!config || !windowInfo?.bounds) {
+    return null
+  }
+
+  const scaleFactor = windowInfo.scaleFactor || 1
+
+  return {
+    chatEntranceArea: createManualPointAreaItem(config.chatCoordinate, windowInfo.bounds, scaleFactor),
+    contactsEntryArea: createManualPointAreaItem(
+      config.contactsCoordinate,
+      windowInfo.bounds,
+      scaleFactor
+    ),
+    chatListArea: createManualQuadAreaItem(config.chatListArea, windowInfo.bounds, scaleFactor),
+    chatContentArea: createManualQuadAreaItem(
+      config.chatContentArea,
+      windowInfo.bounds,
+      scaleFactor
+    ),
+    outputArea: createManualQuadAreaItem(config.outputArea, windowInfo.bounds, scaleFactor)
+  }
+}
+
+export async function getResolvedManualCoordinateLayout(
+  appType: AppType
+): Promise<ResolvedManualCoordinateLayout | null> {
+  const config = getManualCoordinateConfig(appType)
+  const windowInfo = await getWindowInfo(appType, false)
+  if (!config || !windowInfo?.bounds) {
+    return null
+  }
+
+  const scaleFactor = windowInfo.scaleFactor || 1
+
+  return {
+    chatEntranceArea: createManualPointAreaItem(config.chatCoordinate, windowInfo.bounds, scaleFactor),
+    contactsEntryArea: createManualPointAreaItem(
+      config.contactsCoordinate,
+      windowInfo.bounds,
+      scaleFactor
+    ),
+    chatListArea: createManualQuadAreaItem(config.chatListArea, windowInfo.bounds, scaleFactor),
+    chatContentArea: createManualQuadAreaItem(
+      config.chatContentArea,
+      windowInfo.bounds,
+      scaleFactor
+    ),
+    outputArea: createManualQuadAreaItem(config.outputArea, windowInfo.bounds, scaleFactor)
+  }
 }
 
 /**
@@ -310,6 +510,28 @@ export async function detectUnreadArea(
   error?: string
 }> {
   try {
+    const manualLayout = await getResolvedManualCoordinateLayout(appType)
+    if (manualLayout?.chatEntranceArea) {
+      const existingCache = getLayoutCache(appType)
+      setLayoutCache(appType, {
+        ...(existingCache || {
+          searchInputBox: null,
+          headerArea: null,
+          chatMainArea: null,
+          messageInputArea: null,
+          firstContact: null
+        }),
+        chatEntranceArea: manualLayout.chatEntranceArea,
+        timestamp: Date.now(),
+        appType
+      } as LayoutCache)
+
+      return {
+        success: true,
+        chatEntranceArea: manualLayout.chatEntranceArea
+      }
+    }
+
     // 1. 截图
     const screenshotResult = await captureWechatWindow(appType)
     if (!screenshotResult.success || !screenshotResult.screenshotBase64) {
@@ -389,6 +611,14 @@ export async function getUnreadArea(
 }> {
   const cache = getLayoutCache(appType)
   const requireFirstContact = options.requireFirstContact === true
+  const manualLayout = await getResolvedManualCoordinateLayout(appType)
+
+  if (!options.forceRefresh && manualLayout?.chatEntranceArea && !requireFirstContact) {
+    return {
+      chatEntranceArea: manualLayout.chatEntranceArea,
+      firstContact: null
+    }
+  }
 
   if (!options.forceRefresh && cache?.chatEntranceArea) {
     const windowInfo = await getWindowInfo(appType, false)
@@ -443,6 +673,11 @@ export async function getUnreadArea(
  */
 export function getInputAreaFromCache(appType: AppType): LayoutAreaItem | null {
   const cache = getLayoutCache(appType)
+  const manualLayout = getResolvedManualCoordinateLayoutSync(appType)
+
+  if (manualLayout?.outputArea) {
+    return manualLayout.outputArea
+  }
 
   // 已有 messageInputArea 直接返回
   if (cache?.messageInputArea) {
@@ -544,6 +779,33 @@ export async function detectWechatLayout(
 }> {
   try {
     console.log('[VisionUtils] 开始微信布局检测...')
+
+    const manualLayout = await getResolvedManualCoordinateLayout(appType)
+    if (manualLayout?.chatContentArea || manualLayout?.outputArea) {
+      const existingCache = getLayoutCache(appType)
+      const nextChatMainArea = manualLayout.chatContentArea || existingCache?.chatMainArea || null
+      const nextMessageInputArea = manualLayout.outputArea || existingCache?.messageInputArea || null
+
+      setLayoutCache(appType, {
+        ...(existingCache || {
+          chatEntranceArea: null,
+          firstContact: null,
+          searchInputBox: null,
+          headerArea: null
+        }),
+        chatMainArea: nextChatMainArea,
+        messageInputArea: nextMessageInputArea,
+        timestamp: Date.now(),
+        appType
+      } as LayoutCache)
+
+      return {
+        success: true,
+        searchInputBox: existingCache?.searchInputBox || undefined,
+        headerArea: existingCache?.headerArea || undefined,
+        chatMainArea: nextChatMainArea || undefined
+      }
+    }
 
     // 1. 截图
     const screenshotResult = await captureWechatWindow(appType)

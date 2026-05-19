@@ -14,6 +14,8 @@ import { captureWechatWindow, calculateRedDotPercentage } from './screenshot-uti
 import { getWindowInfo } from './window-utils'
 import {
   getUnreadArea,
+  getResolvedManualCoordinateLayout,
+  getResolvedManualCoordinateLayoutSync,
   bboxToCropBounds,
   bboxToScreenCoords,
   parsePoints,
@@ -28,6 +30,10 @@ const IS_WINDOWS = process.platform === 'win32'
 
 interface UnreadDetectOptions {
   forceRefresh?: boolean
+  bypassScreenshotCache?: boolean
+}
+
+interface ChatEntranceSelectedOptions {
   bypassScreenshotCache?: boolean
 }
 
@@ -63,7 +69,53 @@ export async function hasUnreadMessage(
       return { success: false, error: '获取窗口信息失败' }
     }
 
-    // 优先用固定栏位的红点像素扫描，避免 VLM 把左上头像误判为聊天入口。
+    const manualLayout = await getResolvedManualCoordinateLayout(appType)
+    if (manualLayout?.chatEntranceArea?.bbox) {
+      const cropBounds = clampCropBounds(
+        expandCropBounds(
+          bboxToCropBounds(manualLayout.chatEntranceArea.bbox, windowInfo.bounds),
+          windowInfo.bounds,
+          { top: 0.16, right: 0.24, bottom: 0.12, left: 0.14 }
+        ),
+        windowInfo.bounds
+      )
+
+      const screenshotResult = await captureWechatWindow(appType, cropBounds, {
+        bypassCache: options.bypassScreenshotCache
+      })
+      if (!screenshotResult.success || !screenshotResult.screenshotBase64) {
+        return { success: false, error: screenshotResult.error || '局部截图失败' }
+      }
+
+      const percentage = await calculateRedDotPercentage(screenshotResult.screenshotBase64, true)
+      if (percentage === null) {
+        return { success: false, error: '红点计算失败' }
+      }
+
+      return {
+        success: true,
+        hasUnread: percentage >= THRESHOLD,
+        percentage,
+        chatEntranceArea: manualLayout.chatEntranceArea
+      }
+    }
+
+    // 优先让 AI 直接在整窗截图里规划聊天气泡点击点，再换算成屏幕坐标点击。
+    const aiEntrance = await findChatEntranceUnreadByAiPoint(aiClient, appType, windowInfo)
+    if (aiEntrance) {
+      console.log('[HasUnread] Step 1: AI 规划命中聊天入口点击点', {
+        bbox: aiEntrance.bbox,
+        coordinates: aiEntrance.coordinates
+      })
+      return {
+        success: true,
+        hasUnread: true,
+        percentage: 100,
+        chatEntranceArea: aiEntrance
+      }
+    }
+
+    // AI 未返回可用点时，用固定栏位的红点像素扫描兜底，避免 VLM 把左上头像误判为聊天入口。
     const pixelEntrance = await findChatEntranceUnreadByPixelScan(appType, windowInfo)
     if (pixelEntrance) {
       console.log('[HasUnread] Step 1: 像素扫描命中聊天入口红点', {
@@ -132,6 +184,136 @@ export async function hasUnreadMessage(
   } catch (error: any) {
     console.error('[HasUnread] Step 1 失败:', error)
     return { success: false, error: error?.message || String(error) }
+  }
+}
+
+/**
+ * 点击聊天入口后的绿色选中态确认。
+ *
+ * 只围绕“聊天气泡图标”点击点做局部像素判断：选中态会出现大面积微信绿，
+ * 未选中态只有灰色描边和红色角标。这个确认发生在继续扫描会话列表之前。
+ */
+export async function isChatEntranceSelected(
+  _aiClient: AIClient | null,
+  appType: AppType,
+  coordinates: [number, number],
+  options: ChatEntranceSelectedOptions = {}
+): Promise<{
+  success: boolean
+  isSelected: boolean
+  greenPercentage?: number
+  crop?: { x: number; y: number; width: number; height: number }
+  error?: string
+}> {
+  try {
+    const windowInfo = await getWindowInfo(appType, false)
+    if (!windowInfo?.bounds) {
+      return { success: false, isSelected: false, error: '获取窗口信息失败' }
+    }
+
+    const screenshotResult = await captureWechatWindow(appType, undefined, {
+      bypassCache: options.bypassScreenshotCache ?? true
+    })
+    if (!screenshotResult.success || !screenshotResult.screenshotBase64) {
+      return {
+        success: false,
+        isSelected: false,
+        error: screenshotResult.error || '截图失败'
+      }
+    }
+
+    const { Jimp, intToRGBA } = await import('jimp')
+    const buffer = Buffer.from(
+      screenshotResult.screenshotBase64.replace(/^data:image\/\w+;base64,/, ''),
+      'base64'
+    )
+    const image = await Jimp.read(buffer)
+    const { width, height } = image.bitmap
+    if (width <= 0 || height <= 0) {
+      return { success: false, isSelected: false, error: '截图尺寸无效' }
+    }
+
+    const targetPixel = screenCoordsToImagePixel(
+      coordinates,
+      { width, height },
+      screenshotResult,
+      windowInfo
+    )
+
+    const cropSize = clampNumber(Math.round(Math.min(width, height) * 0.03), 48, 72)
+    const crop = clampImageCrop(
+      {
+        x: Math.round(targetPixel.x - cropSize / 2),
+        y: Math.round(targetPixel.y - cropSize / 2),
+        width: cropSize,
+        height: cropSize
+      },
+      { width, height }
+    )
+
+    const greenComponent = findDominantGreenComponent(image, crop, intToRGBA)
+    const totalPixels = crop.width * crop.height
+    const greenPercentage = greenComponent ? (greenComponent.count / totalPixels) * 100 : 0
+    const cropCenter = {
+      x: crop.x + crop.width / 2,
+      y: crop.y + crop.height / 2
+    }
+    const componentCenterDistance = greenComponent
+      ? Math.hypot(greenComponent.centerX - cropCenter.x, greenComponent.centerY - cropCenter.y)
+      : Number.POSITIVE_INFINITY
+    const isSelected = Boolean(
+      greenComponent &&
+      greenComponent.count >= 18 &&
+      greenComponent.width >= 8 &&
+      greenComponent.height >= 8 &&
+      greenComponent.width <= crop.width &&
+      greenComponent.height <= crop.height &&
+      componentCenterDistance <= crop.width * 0.35
+    )
+
+    console.log('[HasUnread] 聊天入口绿色选中态检测:', {
+      targetCoordinates: coordinates,
+      targetPixel: {
+        x: Number(targetPixel.x.toFixed(1)),
+        y: Number(targetPixel.y.toFixed(1))
+      },
+      crop,
+      greenComponent: greenComponent
+        ? {
+            count: greenComponent.count,
+            bounds: [
+              greenComponent.minX,
+              greenComponent.minY,
+              greenComponent.maxX,
+              greenComponent.maxY
+            ],
+            width: greenComponent.width,
+            height: greenComponent.height,
+            center: [
+              Number(greenComponent.centerX.toFixed(1)),
+              Number(greenComponent.centerY.toFixed(1))
+            ],
+            centerDistance: Number(componentCenterDistance.toFixed(1))
+          }
+        : null,
+      greenPercentage: `${greenPercentage.toFixed(2)}%`,
+      threshold: {
+        minComponentPixels: 18,
+        maxCenterDistanceRatio: 0.35
+      },
+      isSelected,
+      geometry: buildScreenshotGeometryLog(screenshotResult, { width, height }, windowInfo)
+    })
+
+    return {
+      success: true,
+      isSelected,
+      greenPercentage,
+      crop
+    }
+  } catch (error: any) {
+    console.error('[HasUnread] 聊天入口绿色选中态检测失败:', error)
+    return { success: false, isSelected: false, error: error?.message || String(error) }
   }
 }
 
@@ -412,11 +594,21 @@ async function findTopUnreadContactByAiPoint(
       }
       return null
     }
+    const coordinates = pointToScreenCoords(point, windowInfo.bounds, windowInfo.scaleFactor)
+    const imageSize = screenshotResult?.nativeImage?.getSize?.() || { width: 0, height: 0 }
+
+    console.log('[HasUnread] AI 未读会话点击点换算完成:', {
+      aiPoint: point,
+      imagePixel: normalizedPointToImagePixel(point, imageSize),
+      actionCoordinates: coordinates,
+      scanRegion,
+      geometry: buildScreenshotGeometryLog(screenshotResult, imageSize, windowInfo)
+    })
 
     return {
       // 点坐标 bbox 会让 RPADevice 直接使用 AI 规划点，不再二次推导。
       bbox: [point[0], point[1], point[0], point[1]],
-      coordinates: pointToScreenCoords(point, windowInfo.bounds, windowInfo.scaleFactor)
+      coordinates
     }
   } catch (error) {
     console.warn('[HasUnread] AI 规划未读会话点击点失败，回退像素扫描:', error)
@@ -590,11 +782,7 @@ async function findTopUnreadContactByPixelScan(
     }
 
     const badgeHeightNorm = topCandidate.height
-    const clickOffsetY = clampNumber(
-      Math.max((52 / height) * 1000, badgeHeightNorm * 1.35),
-      22,
-      42
-    )
+    const clickOffsetY = clampNumber(Math.max((52 / height) * 1000, badgeHeightNorm * 1.35), 22, 42)
     const clickCenterY = clampNumber(
       topCandidate.centerY + clickOffsetY,
       scanRegion[1] + 18,
@@ -611,7 +799,10 @@ async function findTopUnreadContactByPixelScan(
     const rowCoordinates = bboxToScreenCoords(rowBbox, windowInfo.bounds, windowInfo.scaleFactor)
 
     console.log('[HasUnread] 未读红点换算为会话行点击区:', {
-      redDotCenter: [Number(topCandidate.centerX.toFixed(1)), Number(topCandidate.centerY.toFixed(1))],
+      redDotCenter: [
+        Number(topCandidate.centerX.toFixed(1)),
+        Number(topCandidate.centerY.toFixed(1))
+      ],
       clickOffsetY: Number(clickOffsetY.toFixed(1)),
       clickCenterY: Number(clickCenterY.toFixed(1)),
       rowBbox,
@@ -791,7 +982,10 @@ async function findChatEntranceUnreadByPixelScan(
     )
 
     console.log('[HasUnread] 聊天入口红点换算为按钮点击点:', {
-      redDotCenter: [Number(topCandidate.centerX.toFixed(1)), Number(topCandidate.centerY.toFixed(1))],
+      redDotCenter: [
+        Number(topCandidate.centerX.toFixed(1)),
+        Number(topCandidate.centerY.toFixed(1))
+      ],
       iconTarget,
       targetPixel: [Number(targetPixelX.toFixed(1)), Number(targetPixelY.toFixed(1))],
       targetPoint: [Number(targetX.toFixed(1)), Number(targetY.toFixed(1))],
@@ -806,6 +1000,245 @@ async function findChatEntranceUnreadByPixelScan(
   } catch (error) {
     console.warn('[HasUnread] 像素扫描聊天入口失败:', error)
     return null
+  }
+}
+
+async function findChatEntranceUnreadByAiPoint(
+  aiClient: AIClient,
+  appType: AppType,
+  windowInfo: {
+    bounds: { x: number; y: number; width: number; height: number }
+    scaleFactor: number
+  }
+): Promise<LayoutAreaItem | null> {
+  try {
+    const layout = getLayoutCache(appType)
+    const scanRegion = getChatEntranceScanRegion(layout, appType)
+    const screenshotResult = await captureWechatWindow(appType, undefined, {
+      bypassCache: true
+    })
+    if (!screenshotResult.success || !screenshotResult.screenshotBase64) {
+      return null
+    }
+
+    const prompt = buildChatEntranceClickPointPrompt(appType, scanRegion, layout)
+    const vlmResult = await aiClient.detectVision(prompt, screenshotResult.screenshotBase64)
+    console.log('[HasUnread] AI 聊天入口点击点返回:', vlmResult.slice(0, 240))
+
+    const points = parsePoints(vlmResult)
+    const point = points.find((candidate) =>
+      isValidChatEntranceClickPoint(candidate, scanRegion, layout)
+    )
+    if (!point) {
+      if (points.length > 0) {
+        console.warn('[HasUnread] AI 聊天入口点击点不在合法区域，回退像素扫描:', {
+          points,
+          scanRegion
+        })
+      }
+      return null
+    }
+
+    const pointBbox: BBox = [
+      clampNumber(point[0] - 14, 0, 1000),
+      clampNumber(point[1] - 14, 0, 1000),
+      clampNumber(point[0] + 14, 0, 1000),
+      clampNumber(point[1] + 14, 0, 1000)
+    ]
+    const coordinates = pointToScreenCoords(point, windowInfo.bounds, windowInfo.scaleFactor)
+    const imageSize = screenshotResult?.nativeImage?.getSize?.() || { width: 0, height: 0 }
+
+    console.log('[HasUnread] AI 聊天入口点击点换算完成:', {
+      aiPoint: point,
+      imagePixel: normalizedPointToImagePixel(point, imageSize),
+      actionCoordinates: coordinates,
+      scanRegion,
+      geometry: buildScreenshotGeometryLog(screenshotResult, imageSize, windowInfo)
+    })
+
+    return {
+      bbox: pointBbox,
+      coordinates
+    }
+  } catch (error) {
+    console.warn('[HasUnread] AI 规划聊天入口点击点失败，回退像素扫描:', error)
+    return null
+  }
+}
+
+function buildChatEntranceClickPointPrompt(
+  appType: AppType,
+  scanRegion: BBox,
+  layout: ReturnType<typeof getLayoutCache>
+): string {
+  const appName = appType === 'wechat' ? '微信' : '企业微信'
+  const searchLeft = Number.isFinite(layout?.searchInputBox?.bbox?.[0])
+    ? Number(layout?.searchInputBox?.bbox?.[0])
+    : scanRegion[2]
+
+  return `你是桌面 ${appName} 自动化的动作规划智能体，只负责规划点击点，不负责聊天回复。
+
+## 任务
+观察截图，找到左侧导航栏中“带红色未读数字/红点角标”的聊天/消息气泡入口图标，并输出一个可以切换到聊天列表的点击点。
+
+## 点击点要求
+- 必须点击聊天/消息气泡图标本体内部，优先点气泡中心或绿色气泡中心。
+- 如果图标旁有红色数字角标，不要点击红点或数字本身，要点击红点左下方的气泡图标。
+- 只有聊天/消息气泡入口带红色未读数字/红点角标时才输出点击点；如果聊天入口没有红色未读角标，输出 NONE。
+- 不要点击顶部头像，不要点击联系人图标，不要点击公众号/服务号/订阅号列表项，不要点击中间会话列表。
+- 只允许选择左侧导航栏区域，归一化范围大致是 x=${Math.round(scanRegion[0])}~${Math.round(scanRegion[2])}，y=${Math.round(scanRegion[1])}~${Math.round(scanRegion[3])}，并且必须在搜索框左侧 x<${Math.round(searchLeft)}。
+- 如果没有看到带红色未读角标的聊天/消息气泡入口，输出 NONE。
+
+## 输出格式
+只输出一行：
+<point>x,y</point>
+或：
+NONE`
+}
+
+function isValidChatEntranceClickPoint(
+  point: Point,
+  scanRegion: BBox,
+  layout: ReturnType<typeof getLayoutCache>
+): boolean {
+  const [x, y] = point
+  const searchLeft = Number.isFinite(layout?.searchInputBox?.bbox?.[0])
+    ? Number(layout?.searchInputBox?.bbox?.[0])
+    : scanRegion[2] + 1
+
+  return (
+    x >= scanRegion[0] &&
+    x <= Math.min(scanRegion[2], searchLeft - 4) &&
+    y >= scanRegion[1] &&
+    y <= scanRegion[3]
+  )
+}
+
+function getChatEntranceScanRegion(
+  layout: ReturnType<typeof getLayoutCache>,
+  appType: AppType
+): BBox {
+  const manualLayout = getResolvedManualCoordinateLayoutSync(appType)
+  if (manualLayout?.chatEntranceArea?.bbox) {
+    const [x1, y1, x2, y2] = manualLayout.chatEntranceArea.bbox
+    return [
+      clampNumber(x1 - 40, 0, 1000),
+      clampNumber(y1 - 60, 0, 1000),
+      clampNumber(x2 + 40, 0, 1000),
+      clampNumber(y2 + 60, 0, 1000)
+    ]
+  }
+
+  const chatLeft = Number.isFinite(layout?.chatMainArea?.bbox?.[0])
+    ? Number(layout?.chatMainArea?.bbox?.[0])
+    : 320
+  const searchLeft = Number.isFinite(layout?.searchInputBox?.bbox?.[0])
+    ? Number(layout?.searchInputBox?.bbox?.[0])
+    : chatLeft * 0.16
+  const searchTop = Number.isFinite(layout?.searchInputBox?.bbox?.[1])
+    ? Number(layout?.searchInputBox?.bbox?.[1])
+    : 48
+  const xRight = clampNumber(
+    Math.min(searchLeft - 4, chatLeft * (appType === 'wechat' ? 0.18 : 0.22)),
+    32,
+    96
+  )
+  const yTop = clampNumber(Math.max(searchTop + 18, 68), 50, 150)
+  const yBottom = appType === 'wechat' ? 250 : 360
+
+  return [0, yTop, xRight, yBottom]
+}
+
+function findDominantGreenComponent(
+  image: any,
+  crop: { x: number; y: number; width: number; height: number },
+  intToRGBA: (color: number) => { r: number; g: number; b: number; a: number }
+): {
+  minX: number
+  maxX: number
+  minY: number
+  maxY: number
+  width: number
+  height: number
+  count: number
+  centerX: number
+  centerY: number
+} | null {
+  const { width, height } = image.bitmap
+  const xStart = Math.max(0, Math.floor(crop.x))
+  const yStart = Math.max(0, Math.floor(crop.y))
+  const xEnd = Math.min(width - 1, Math.ceil(crop.x + crop.width))
+  const yEnd = Math.min(height - 1, Math.ceil(crop.y + crop.height))
+  const regionWidth = xEnd - xStart + 1
+  const regionHeight = yEnd - yStart + 1
+  if (regionWidth <= 1 || regionHeight <= 1) return null
+
+  const visited = new Uint8Array(regionWidth * regionHeight)
+  const toIndex = (x: number, y: number) => (y - yStart) * regionWidth + (x - xStart)
+  const isGreenPixel = (x: number, y: number): boolean => {
+    const { r, g, b, a } = intToRGBA(image.getPixelColor(x, y))
+    return a > 128 && g >= 130 && r <= 120 && b >= 70 && b <= 220 && g > r * 1.2 && g > b * 1.02
+  }
+
+  let best: { minX: number; maxX: number; minY: number; maxY: number; count: number } | null = null
+
+  for (let y = yStart; y <= yEnd; y += 1) {
+    for (let x = xStart; x <= xEnd; x += 1) {
+      const idx = toIndex(x, y)
+      if (visited[idx]) continue
+      visited[idx] = 1
+      if (!isGreenPixel(x, y)) continue
+
+      let minX = x
+      let maxX = x
+      let minY = y
+      let maxY = y
+      let count = 0
+      const stack: Array<[number, number]> = [[x, y]]
+
+      while (stack.length > 0) {
+        const [cx, cy] = stack.pop()!
+        count += 1
+        minX = Math.min(minX, cx)
+        maxX = Math.max(maxX, cx)
+        minY = Math.min(minY, cy)
+        maxY = Math.max(maxY, cy)
+
+        for (let ny = cy - 1; ny <= cy + 1; ny += 1) {
+          if (ny < yStart || ny > yEnd) continue
+          for (let nx = cx - 1; nx <= cx + 1; nx += 1) {
+            if (nx < xStart || nx > xEnd) continue
+            const nextIdx = toIndex(nx, ny)
+            if (visited[nextIdx]) continue
+            visited[nextIdx] = 1
+            if (isGreenPixel(nx, ny)) stack.push([nx, ny])
+          }
+        }
+      }
+
+      const componentWidth = maxX - minX + 1
+      const componentHeight = maxY - minY + 1
+      if (
+        count >= 18 &&
+        componentWidth >= 8 &&
+        componentHeight >= 8 &&
+        componentWidth <= Math.round(crop.width * 0.95) &&
+        componentHeight <= Math.round(crop.height * 0.95) &&
+        (!best || count > best.count)
+      ) {
+        best = { minX, maxX, minY, maxY, count }
+      }
+    }
+  }
+
+  if (!best) return null
+
+  return {
+    ...best,
+    width: best.maxX - best.minX + 1,
+    height: best.maxY - best.minY + 1,
+    centerX: (best.minX + best.maxX) / 2,
+    centerY: (best.minY + best.maxY) / 2
   }
 }
 
@@ -834,7 +1267,8 @@ function findChatIconTargetNearBadge(
     const isWeChatGreen = g >= 135 && r <= 90 && b >= 80 && b <= 210 && g > r * 1.55 && g > b * 1.05
     const max = Math.max(r, g, b)
     const min = Math.min(r, g, b)
-    const isDarkGreyStroke = max - min <= 30 && r >= 55 && r <= 155 && g >= 55 && g <= 155 && b >= 55 && b <= 155
+    const isDarkGreyStroke =
+      max - min <= 30 && r >= 55 && r <= 155 && g >= 55 && g <= 155 && b >= 55 && b <= 155
     return isWeChatGreen || isDarkGreyStroke
   }
 
@@ -862,7 +1296,10 @@ function findChatIconTargetNearBadge(
   }
 }
 
-function getContactListScanRegion(layout: ReturnType<typeof getLayoutCache>, appType: AppType): BBox {
+function getContactListScanRegion(
+  layout: ReturnType<typeof getLayoutCache>,
+  appType: AppType
+): BBox {
   const chatLeft = Number.isFinite(layout?.chatMainArea?.bbox?.[0])
     ? Number(layout?.chatMainArea?.bbox?.[0])
     : 240
@@ -886,6 +1323,20 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }
 
+function normalizedPointToImagePixel(
+  point: Point,
+  imageSize: { width: number; height: number }
+): { x: number; y: number } | null {
+  if (imageSize.width <= 0 || imageSize.height <= 0) {
+    return null
+  }
+
+  return {
+    x: Number(((point[0] / 1000) * imageSize.width).toFixed(1)),
+    y: Number(((point[1] / 1000) * imageSize.height).toFixed(1))
+  }
+}
+
 function imagePixelToScreenCoords(
   point: { x: number; y: number },
   imageSize: { width: number; height: number },
@@ -905,6 +1356,47 @@ function imagePixelToScreenCoords(
   }
 
   return [Math.round(logicalX), Math.round(logicalY)]
+}
+
+function screenCoordsToImagePixel(
+  coordinates: [number, number],
+  imageSize: { width: number; height: number },
+  screenshotResult: any,
+  windowInfo: {
+    bounds: { x: number; y: number; width: number; height: number }
+    scaleFactor: number
+  }
+): { x: number; y: number } {
+  const bounds = screenshotResult?.bounds || windowInfo.bounds
+  const scaleFactor = screenshotResult?.display?.scaleFactor || windowInfo.scaleFactor || 1
+  const screenX = coordinates[0]
+  const screenY = coordinates[1]
+  const logicalX = IS_WINDOWS ? screenX / scaleFactor - bounds.x : screenX - bounds.x
+  const logicalY = IS_WINDOWS ? screenY / scaleFactor - bounds.y : screenY - bounds.y
+
+  return {
+    x: clampNumber(
+      (logicalX / Math.max(1, bounds.width)) * imageSize.width,
+      0,
+      imageSize.width - 1
+    ),
+    y: clampNumber(
+      (logicalY / Math.max(1, bounds.height)) * imageSize.height,
+      0,
+      imageSize.height - 1
+    )
+  }
+}
+
+function clampImageCrop(
+  crop: { x: number; y: number; width: number; height: number },
+  size: { width: number; height: number }
+): { x: number; y: number; width: number; height: number } {
+  const x = Math.max(0, Math.min(crop.x, Math.max(0, size.width - 1)))
+  const y = Math.max(0, Math.min(crop.y, Math.max(0, size.height - 1)))
+  const width = Math.max(1, Math.min(crop.width, size.width - x))
+  const height = Math.max(1, Math.min(crop.height, size.height - y))
+  return { x, y, width, height }
 }
 
 function buildScreenshotGeometryLog(

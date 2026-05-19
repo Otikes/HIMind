@@ -3,8 +3,9 @@
 //
 // 当前支持：
 // 1. OpenAI 兼容 /chat/completions
-// 2. Anthropic /v1/messages
-// 3. Gemini generateContent
+// 2. OpenAI Responses /responses
+// 3. Anthropic /v1/messages
+// 4. Gemini generateContent
 //
 // 两种用途：
 //   1. 聊天回复：截图 → AI 分析 → 回复文字
@@ -12,6 +13,7 @@
 
 export type AIProtocol =
   | 'openai-chat'
+  | 'openai-responses'
   | 'anthropic-messages'
   | 'gemini-generate-content'
 
@@ -30,6 +32,7 @@ export interface AIClientConfig {
   apiKey: string
   model: string
   baseURL: string
+  useFullEndpoint: boolean
   systemPrompt: string
   protocol: AIProtocolSetting
   authMode: AIAuthModeSetting
@@ -84,6 +87,7 @@ export class AIClient {
       apiKey: String(config.apiKey || '').trim(),
       model: String(config.model || DEFAULT_MODEL).trim(),
       baseURL: String(config.baseURL || DEFAULT_BASE_URL).trim(),
+      useFullEndpoint: Boolean(config.useFullEndpoint),
       systemPrompt: config.systemPrompt || REPLY_SYSTEM_PROMPT,
       protocol: config.protocol || DEFAULT_PROTOCOL,
       authMode: config.authMode || DEFAULT_AUTH_MODE
@@ -167,6 +171,7 @@ export class AIClient {
     this.config.apiKey = String(this.config.apiKey || '').trim()
     this.config.model = String(this.config.model || DEFAULT_MODEL).trim()
     this.config.baseURL = String(this.config.baseURL || DEFAULT_BASE_URL).trim()
+    this.config.useFullEndpoint = Boolean(this.config.useFullEndpoint)
     this.config.protocol = this.normalizeProtocolSetting(this.config.protocol)
     this.config.authMode = this.normalizeAuthModeSetting(this.config.authMode)
   }
@@ -226,6 +231,23 @@ export class AIClient {
                 parts: [{ text: userMessage }]
               }
             ]
+          }
+        }
+      case 'openai-responses':
+        return {
+          protocol,
+          authMode,
+          url,
+          headers: this.buildHeaders(authMode, protocol),
+          body: {
+            model: this.config.model,
+            input: [
+              {
+                role: 'user',
+                content: [{ type: 'input_text', text: userMessage }]
+              }
+            ],
+            stream: false
           }
         }
       case 'openai-chat':
@@ -314,6 +336,27 @@ export class AIClient {
                 ]
               }
             ]
+          }
+        }
+      case 'openai-responses':
+        return {
+          protocol,
+          authMode,
+          url,
+          headers: this.buildHeaders(authMode, protocol),
+          body: {
+            model: this.config.model,
+            instructions: systemPrompt,
+            input: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'input_image', image_url: image.dataUrl },
+                  { type: 'input_text', text: userText }
+                ]
+              }
+            ],
+            stream: false
           }
         }
       case 'openai-chat':
@@ -410,6 +453,9 @@ export class AIClient {
     ) {
       return 'gemini-generate-content'
     }
+    if (baseURL.includes('/responses')) {
+      return 'openai-responses'
+    }
     return 'openai-chat'
   }
 
@@ -437,12 +483,17 @@ export class AIClient {
 
   private resolveEndpoint(protocol: AIProtocol): string {
     const baseURL = this.normalizeBaseURL(this.config.baseURL)
+    if (this.config.useFullEndpoint) {
+      return baseURL
+    }
 
     switch (protocol) {
       case 'anthropic-messages':
         return this.ensureEndpoint(baseURL, '/messages')
       case 'gemini-generate-content':
         return this.ensureGeminiEndpoint(baseURL)
+      case 'openai-responses':
+        return this.ensureEndpoint(baseURL, '/responses')
       case 'openai-chat':
       default:
         return this.ensureEndpoint(baseURL, '/chat/completions')
@@ -504,6 +555,11 @@ export class AIClient {
         if (text) return text
         break
       }
+      case 'openai-responses': {
+        const text = this.extractResponsesText(responseData)
+        if (text) return text
+        break
+      }
       case 'openai-chat':
       default: {
         const content = responseData?.choices?.[0]?.message?.content
@@ -518,6 +574,40 @@ export class AIClient {
       JSON.stringify(responseData).slice(0, 500)
     )
     return ''
+  }
+
+  private extractResponsesText(responseData: any): string {
+    if (typeof responseData?.output_text === 'string' && responseData.output_text.trim()) {
+      return responseData.output_text.trim()
+    }
+
+    const output = responseData?.output
+    if (!Array.isArray(output)) {
+      return ''
+    }
+
+    return output
+      .flatMap((item) => {
+        if (typeof item?.text === 'string') {
+          return item.text
+        }
+
+        const content = item?.content
+        if (!Array.isArray(content)) {
+          return []
+        }
+
+        return content
+          .map((contentItem) => {
+            if (typeof contentItem === 'string') return contentItem
+            if (typeof contentItem?.text === 'string') return contentItem.text
+            return ''
+          })
+          .filter(Boolean)
+      })
+      .filter(Boolean)
+      .join('\n')
+      .trim()
   }
 
   private flattenTextContent(content: any): string {
@@ -626,7 +716,10 @@ export class AIClient {
         hints.push('常见原因是把其他平台的 key 发到了当前地址，或当前服务不接受现在的鉴权头')
       }
 
-      if (request.protocol === 'openai-chat' && request.authMode === 'bearer') {
+      if (
+        (request.protocol === 'openai-chat' || request.protocol === 'openai-responses') &&
+        request.authMode === 'bearer'
+      ) {
         hints.push('如果这是 Azure OpenAI、Anthropic 网关或自建代理，可尝试把鉴权方式切到 api-key、x-api-key 或 Authorization 原样')
       }
     }
@@ -638,6 +731,9 @@ export class AIClient {
           break
         case 'gemini-generate-content':
           hints.push('Gemini 协议通常应指向 /v1beta，最终会拼成 /models/{model}:generateContent')
+          break
+        case 'openai-responses':
+          hints.push('OpenAI Responses 协议通常应填写 base URL（如 /v1、/api/v3）或完整 /responses 端点')
           break
         case 'openai-chat':
         default:
@@ -664,6 +760,8 @@ export class AIClient {
         return 'Anthropic Messages'
       case 'gemini-generate-content':
         return 'Gemini GenerateContent'
+      case 'openai-responses':
+        return 'OpenAI Responses'
       case 'openai-chat':
       default:
         return 'OpenAI Chat Completions'
@@ -705,10 +803,42 @@ export class AIClient {
 
   private ensureEndpoint(baseURL: string, endpointPath: string): string {
     const normalizedPath = endpointPath.toLowerCase()
-    const lower = baseURL.toLowerCase()
+    const knownTextEndpointSuffixes = ['/chat/completions', '/responses', '/messages']
 
-    if (lower.includes(normalizedPath)) {
-      return baseURL
+    try {
+      const parsed = new URL(baseURL)
+      const lowerPath = parsed.pathname.toLowerCase()
+
+      if (lowerPath.endsWith(normalizedPath)) {
+        return parsed.toString()
+      }
+
+      const matchedTextSuffix = knownTextEndpointSuffixes.find((suffix) =>
+        lowerPath.endsWith(suffix)
+      )
+      if (matchedTextSuffix) {
+        parsed.pathname = `${parsed.pathname.slice(0, parsed.pathname.length - matchedTextSuffix.length)}${endpointPath}`
+        return parsed.toString()
+      }
+
+      if (parsed.search) {
+        return parsed.toString()
+      }
+
+      parsed.pathname = `${parsed.pathname.replace(/\/+$/, '')}${endpointPath}`
+      return parsed.toString()
+    } catch {
+      const lower = baseURL.toLowerCase()
+
+      if (lower.endsWith(normalizedPath)) {
+        return baseURL
+      }
+
+      for (const suffix of knownTextEndpointSuffixes) {
+        if (lower.endsWith(suffix)) {
+          return `${baseURL.slice(0, baseURL.length - suffix.length)}${endpointPath}`
+        }
+      }
     }
 
     if (baseURL.includes('?')) {
@@ -744,6 +874,7 @@ export class AIClient {
     switch (protocol) {
       case 'anthropic-messages':
       case 'gemini-generate-content':
+      case 'openai-responses':
       case 'openai-chat':
       case 'auto':
         return protocol

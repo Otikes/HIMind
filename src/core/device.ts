@@ -7,14 +7,37 @@
 import { AppType } from './rpa/types'
 import { BBox } from './rpa/vision-utils'
 import { AIAuthModeSetting, AIProtocolSetting } from './ai-client'
+import type { CoordinateConfig } from '../shared/app-settings'
+
+export type ClickActionReason =
+  | 'clicked'
+  | 'cancelled'
+  | 'robot_unavailable'
+  | 'focus_failed'
+  | 'move_not_confirmed'
+  | 'click_not_issued'
+
+export interface ClickActionResult {
+  success: boolean
+  reason: ClickActionReason
+  label: string
+  target: { x: number; y: number }
+  actualCursor?: { x: number; y: number }
+  distanceFromTarget?: number
+  focusConfirmed: boolean
+  clickCount: 1 | 2
+}
 
 export interface DesktopDevice {
   // ── 配置 ──
   setAppType(appType: AppType): void
+  setCoordinateConfig(config: CoordinateConfig): void
+  getConfiguredChatEntranceCoords(): [number, number] | null
   setVisionConfig(config: {
     apiKey: string
     model?: string
     baseURL?: string
+    useFullEndpoint?: boolean
     protocol?: AIProtocolSetting
     authMode?: AIAuthModeSetting
   }): void
@@ -34,10 +57,7 @@ export interface DesktopDevice {
    * Step 1 粗检测：聊天入口是否有红点？
    * 内部流程: VLM 定位 chatEntranceArea → 局部 crop → 红点像素扫描
    */
-  hasUnreadMessage(options?: {
-    forceRefresh?: boolean
-    bypassScreenshotCache?: boolean
-  }): Promise<{
+  hasUnreadMessage(options?: { forceRefresh?: boolean; bypassScreenshotCache?: boolean }): Promise<{
     success: boolean
     hasUnread: boolean
     chatEntranceArea?: { bbox: BBox; coordinates: [number, number] }
@@ -55,6 +75,20 @@ export interface DesktopDevice {
     success: boolean
     isUnread: boolean
     firstContactCoords?: [number, number]
+    error?: string
+  }>
+
+  /**
+   * 点击聊天入口后确认左侧聊天气泡是否已经变成绿色选中态。
+   * 未确认前不应继续点击会话列表，避免落在订阅号/服务号等非聊天区域。
+   */
+  isChatEntranceSelected(
+    coordinates: [number, number],
+    options?: { bypassScreenshotCache?: boolean }
+  ): Promise<{
+    success: boolean
+    isSelected: boolean
+    greenPercentage?: number
     error?: string
   }>
 
@@ -92,28 +126,15 @@ export interface DesktopDevice {
   sendImage(imagePath: string, caption?: string): Promise<void>
 
   /**
-   * 点击红点区域激活未读消息（视觉路线）
-   * 默认使用温和单击，避免左侧消息列表偶发跳动
-   */
-  activeUnreadByClick(
-    coordinates: [number, number],
-    options?: { clickCount?: 1 | 2 }
-  ): Promise<void>
-
-  /**
    * 点击联系人列表中的第一个联系人
    */
-  clickUnreadContact(
-    coordinates: [number, number],
-    options?: { clickCount?: 1 | 2 }
-  ): Promise<void>
+  clickUnreadContact(coordinates: [number, number], options?: { clickCount?: 1 | 2 }): Promise<void>
 
   /**
    * 在当前鼠标位置补点，不重新移动。
-   * 作者：ZoStar
    */
   clickCurrentPosition(options?: { clickCount?: 1 | 2 }): Promise<void>
 
   /** 点击指定坐标 */
-  clickAt(x: number, y: number): Promise<void>
+  clickAt(x: number, y: number): Promise<ClickActionResult>
 }

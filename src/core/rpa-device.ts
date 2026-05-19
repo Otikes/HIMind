@@ -5,14 +5,16 @@
 // 所有感知和动作能力在这里汇聚
 
 import { DesktopDevice } from './device'
+import type { ClickActionResult } from './device'
 import { AIAuthModeSetting, AIClient, AIProtocolSetting } from './ai-client'
 import { AppType } from './rpa/types'
 import { BBox } from './rpa/vision-utils'
+import type { CoordinateConfig } from '../shared/app-settings'
 import { captureChatMainArea, takeWeChatScreenshot } from './rpa/screenshot-utils'
 import {
   sendReplyAction,
   sendImageAction,
-  activeUnreadByClickAction,
+  clickAtAction,
   clickUnreadContactAction,
   clickCurrentPositionAction,
   cancelPendingInputActions,
@@ -20,7 +22,8 @@ import {
 } from './rpa/input-utils'
 import {
   hasUnreadMessage as hasUnreadMessageDetect,
-  isChatContactUnread as isChatContactUnreadDetect
+  isChatContactUnread as isChatContactUnreadDetect,
+  isChatEntranceSelected as isChatEntranceSelectedDetect
 } from './rpa/has-unread'
 import {
   setChatBaseline as setChatBaselineFn,
@@ -32,6 +35,7 @@ import {
   detectWechatLayout,
   getInputAreaFromCache,
   getLayoutCache,
+  setManualCoordinateConfig,
   setLayoutCache
 } from './rpa/vision-utils'
 import { getWindowInfo } from './rpa/window-utils'
@@ -41,15 +45,40 @@ const IS_WINDOWS = process.platform === 'win32'
 export class RPADevice implements DesktopDevice {
   private appType: AppType = 'wechat'
   private aiClient: AIClient | null = null
+  private coordinateConfig: CoordinateConfig | null = null
 
   setAppType(appType: AppType): void {
     this.appType = appType
+    if (this.coordinateConfig) {
+      setManualCoordinateConfig(this.appType, this.coordinateConfig)
+    }
+  }
+
+  setCoordinateConfig(config: CoordinateConfig): void {
+    this.coordinateConfig = config
+    setManualCoordinateConfig(this.appType, config)
+    this.clearUnreadCache()
+  }
+
+  getConfiguredChatEntranceCoords(): [number, number] | null {
+    const x = Number(this.coordinateConfig?.chatCoordinate?.x || '')
+    const y = Number(this.coordinateConfig?.chatCoordinate?.y || '')
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return null
+    }
+
+    if (x <= 0 || y <= 0) {
+      return null
+    }
+
+    return [Math.round(x), Math.round(y)]
   }
 
   setVisionConfig(config: {
     apiKey: string
     model?: string
     baseURL?: string
+    useFullEndpoint?: boolean
     protocol?: AIProtocolSetting
     authMode?: AIAuthModeSetting
   }): void {
@@ -62,6 +91,7 @@ export class RPADevice implements DesktopDevice {
       apiKey: config.apiKey,
       model: config.model,
       baseURL: config.baseURL,
+      useFullEndpoint: config.useFullEndpoint,
       protocol: config.protocol,
       authMode: config.authMode
     })
@@ -249,9 +279,35 @@ export class RPADevice implements DesktopDevice {
     }
   }
 
+  async isChatEntranceSelected(
+    coordinates: [number, number],
+    options?: { bypassScreenshotCache?: boolean }
+  ): Promise<{
+    success: boolean
+    isSelected: boolean
+    greenPercentage?: number
+    error?: string
+  }> {
+    const result = await isChatEntranceSelectedDetect(
+      this.aiClient,
+      this.appType,
+      coordinates,
+      options
+    )
+    if (!result.success) {
+      console.warn('[RPADevice] isChatEntranceSelected 失败:', result.error)
+    }
+
+    return {
+      success: result.success,
+      isSelected: result.isSelected,
+      greenPercentage: result.greenPercentage,
+      error: result.error
+    }
+  }
+
   /**
    * 将未读红点/头像识别结果转换成更稳的会话行点击点。
-   * 作者：ZoStar
    * 宽行 bbox 优先点标题/预览文字区域，减少点到头像或红点后只清未读、不切换右侧面板的概率。
    */
   private async resolveUnreadContactClickCoords(contact: {
@@ -276,7 +332,7 @@ export class RPADevice implements DesktopDevice {
     const searchBottom = layout?.searchInputBox?.bbox?.[3]
     const isWideRowBox = width >= 80
 
-    // 作者：ZoStar：宽行向右取 58%，落在会话标题/消息预览附近，比头像区域更稳定。
+    // 宽行向右取 58%，落在会话标题/消息预览附近，比头像区域更稳定。
     let targetX = isWideRowBox ? x1 + width * 0.58 : x2 + Math.max(width * 1.15, 24)
     if (Number.isFinite(chatLeft)) {
       targetX = Math.min(targetX, Number(chatLeft) - 14)
@@ -374,17 +430,6 @@ export class RPADevice implements DesktopDevice {
   }
 
   /**
-   * 点击红点区域激活未读消息（视觉路线）
-   * 微信场景双击，企业微信场景单击
-   */
-  async activeUnreadByClick(
-    coordinates: [number, number],
-    options?: { clickCount?: 1 | 2 }
-  ): Promise<void> {
-    await activeUnreadByClickAction(coordinates, this.appType, options)
-  }
-
-  /**
    * 点击联系人列表中的第一个联系人
    */
   async clickUnreadContact(
@@ -396,14 +441,13 @@ export class RPADevice implements DesktopDevice {
 
   /**
    * 保持当前鼠标位置补点，不重新移动。
-   * 作者：ZoStar
    */
   async clickCurrentPosition(options?: { clickCount?: 1 | 2 }): Promise<void> {
     await clickCurrentPositionAction(this.appType, options)
   }
 
-  async clickAt(x: number, y: number): Promise<void> {
-    await clickUnreadContactAction([x, y], this.appType)
+  async clickAt(x: number, y: number): Promise<ClickActionResult> {
+    return await clickAtAction([x, y], this.appType, { label: 'configured-chat-coordinate' })
   }
 }
 

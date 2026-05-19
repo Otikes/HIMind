@@ -1,6 +1,7 @@
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react'
 import {
   createDefaultAppSettings,
+  createDefaultCoordinateConfig,
   DEFAULT_MODEL_NAME,
   DEFAULT_SERVICE_BASE_URL
 } from '../../shared/app-settings'
@@ -17,7 +18,10 @@ import type {
 } from '../../shared/app-settings'
 import { t } from './i18n'
 import BasicSettingsCard from './BasicSettingsCard'
+import type { BasicSettingsSubTab } from './BasicSettingsCard'
 import ControlHome from './control-home'
+import CursorPositionBadge from './CursorPositionBadge'
+import { useCursorPosition } from './useCursorPosition'
 import './index.css'
 
 type EngineStatus = 'idle' | 'running' | 'error'
@@ -31,6 +35,11 @@ type CharacterFieldKey = Exclude<
 >
 
 type ProviderFieldType = 'string' | 'password' | 'select' | 'boolean'
+type ProtocolOption = {
+  value: ModelServiceProtocolSetting
+  labelKey: I18nKey
+  endpointLabel?: string
+}
 
 interface ProviderSchemaField {
   type: ProviderFieldType
@@ -84,6 +93,7 @@ const PROVIDER_FIELD_LABELS: Record<string, string> = {
 const TEXT_PROTOCOL_VALUES = new Set<ModelServiceProtocolSetting>([
   'auto',
   'openai-chat',
+  'openai-responses',
   'anthropic-messages',
   'gemini-generate-content'
 ])
@@ -191,35 +201,67 @@ const AUTH_MODE_OPTIONS: Array<{ value: ModelServiceAuthModeSetting; labelKey: I
   { value: 'x-goog-api-key', labelKey: 'settings.visionAuthMode.option.xGoogApiKey' }
 ]
 
-const TEXT_PROTOCOL_OPTIONS: Array<{ value: ModelServiceProtocolSetting; labelKey: I18nKey }> = [
+const TEXT_PROTOCOL_OPTIONS: ProtocolOption[] = [
   { value: 'auto', labelKey: 'settings.visionProtocol.option.auto' },
-  { value: 'openai-chat', labelKey: 'settings.visionProtocol.option.openai' },
-  { value: 'anthropic-messages', labelKey: 'settings.visionProtocol.option.anthropic' },
-  { value: 'gemini-generate-content', labelKey: 'settings.visionProtocol.option.gemini' }
+  {
+    value: 'openai-chat',
+    labelKey: 'settings.visionProtocol.option.openai',
+    endpointLabel: '/chat/completions'
+  },
+  {
+    value: 'openai-responses',
+    labelKey: 'settings.visionProtocol.option.openaiResponses',
+    endpointLabel: '/responses'
+  },
+  {
+    value: 'anthropic-messages',
+    labelKey: 'settings.visionProtocol.option.anthropic',
+    endpointLabel: '/v1/messages'
+  },
+  {
+    value: 'gemini-generate-content',
+    labelKey: 'settings.visionProtocol.option.gemini',
+    endpointLabel: 'generateContent'
+  }
 ]
 
-const IMAGE_VIDEO_PROTOCOL_OPTIONS: Array<{
-  value: ModelServiceProtocolSetting
-  labelKey: I18nKey
-}> = [
+const IMAGE_VIDEO_PROTOCOL_OPTIONS: ProtocolOption[] = [
   { value: 'auto', labelKey: 'settings.visionProtocol.option.auto' },
-  { value: 'openai-images', labelKey: 'settings.model.protocol.option.openaiImages' },
-  { value: 'openai-chat', labelKey: 'settings.visionProtocol.option.openai' },
-  { value: 'gemini-generate-content', labelKey: 'settings.visionProtocol.option.gemini' },
+  {
+    value: 'openai-images',
+    labelKey: 'settings.model.protocol.option.openaiImages',
+    endpointLabel: '/images'
+  },
+  {
+    value: 'openai-chat',
+    labelKey: 'settings.visionProtocol.option.openai',
+    endpointLabel: '/chat/completions'
+  },
+  {
+    value: 'gemini-generate-content',
+    labelKey: 'settings.visionProtocol.option.gemini',
+    endpointLabel: 'generateContent'
+  },
   { value: 'custom-media-http', labelKey: 'settings.model.protocol.option.customMedia' }
 ]
 
-const AUDIO_PROTOCOL_OPTIONS: Array<{ value: ModelServiceProtocolSetting; labelKey: I18nKey }> = [
+const AUDIO_PROTOCOL_OPTIONS: ProtocolOption[] = [
   { value: 'auto', labelKey: 'settings.visionProtocol.option.auto' },
   {
     value: 'openai-audio-transcriptions',
-    labelKey: 'settings.model.protocol.option.openaiAudioTranscriptions'
+    labelKey: 'settings.model.protocol.option.openaiAudioTranscriptions',
+    endpointLabel: '/audio/transcriptions'
   },
   {
     value: 'openai-audio-speech',
-    labelKey: 'settings.model.protocol.option.openaiAudioSpeech'
+    labelKey: 'settings.model.protocol.option.openaiAudioSpeech',
+    endpointLabel: '/audio/speech'
   },
-  { value: 'openai-chat', labelKey: 'settings.visionProtocol.option.openai' },
+  {
+    value: 'openai-chat',
+    labelKey: 'settings.visionProtocol.option.openai',
+    endpointLabel: '/chat/completions'
+  },
   { value: 'custom-media-http', labelKey: 'settings.model.protocol.option.customMedia' }
 ]
 
@@ -301,11 +343,8 @@ function PasswordField({
   placeholder?: string
   autoComplete?: string
 }): JSX.Element {
-  const [visible, setVisible] = useState(false)
-
-  useEffect(() => {
-    setVisible(false)
-  }, [fieldId])
+  const [visibility, setVisibility] = useState({ fieldId, visible: false })
+  const visible = visibility.fieldId === fieldId ? visibility.visible : false
 
   return (
     <div className="password-input-wrap">
@@ -325,10 +364,92 @@ function PasswordField({
         }
         aria-pressed={visible}
         onMouseDown={(event) => event.preventDefault()}
-        onClick={() => setVisible((current) => !current)}
+        onClick={() => setVisibility({ fieldId, visible: !visible })}
       >
         {visible ? <EyeOffIcon /> : <EyeIcon />}
       </button>
+    </div>
+  )
+}
+
+function ProtocolSelect({
+  value,
+  options,
+  onChange
+}: {
+  value: ModelServiceProtocolSetting
+  options: ProtocolOption[]
+  onChange: (value: ModelServiceProtocolSetting) => void
+}): JSX.Element {
+  const [open, setOpen] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const selected = options.find((option) => option.value === value) || options[0]
+
+  useEffect(() => {
+    if (!open) {
+      return
+    }
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) {
+        setOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false)
+      }
+    }
+
+    document.addEventListener('pointerdown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [open])
+
+  return (
+    <div className="protocol-select-wrap" ref={rootRef}>
+      <button
+        className="protocol-select-trigger"
+        type="button"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={t('settings.model.protocol')}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className="protocol-select-name">{t(selected.labelKey)}</span>
+        {selected.endpointLabel ? (
+          <span className="protocol-select-endpoint">{selected.endpointLabel}</span>
+        ) : null}
+      </button>
+
+      {open ? (
+        <div className="protocol-select-menu" role="listbox">
+          {options.map((option) => {
+            const isSelected = option.value === value
+            return (
+              <button
+                key={option.value}
+                className={`protocol-select-option${isSelected ? ' protocol-select-option-selected' : ''}`}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                onClick={() => {
+                  onChange(option.value)
+                  setOpen(false)
+                }}
+              >
+                <span className="protocol-select-name">{t(option.labelKey)}</span>
+                {option.endpointLabel ? (
+                  <span className="protocol-select-endpoint">{option.endpointLabel}</span>
+                ) : null}
+              </button>
+            )
+          })}
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -337,6 +458,7 @@ function App(): JSX.Element {
   const [view, setView] = useState<View>('control')
   const [status, setStatus] = useState<EngineStatus>('idle')
   const [engineAction, setEngineAction] = useState<EngineActionState>(null)
+  const cursorPosition = useCursorPosition()
 
   useEffect(() => {
     const syncStatus = async () => {
@@ -441,6 +563,10 @@ function App(): JSX.Element {
             <span>{t('tab.control')}</span>
           </button>
           <div className="settings-header-title">{t('tab.settings')}</div>
+          <CursorPositionBadge
+            position={cursorPosition}
+            className="cursor-position-badge-settings-header"
+          />
         </header>
       ) : null}
 
@@ -469,6 +595,7 @@ function App(): JSX.Element {
 function SettingsPanel() {
   const [draft, setDraft] = useState<AppSettings>(createDefaultAppSettings())
   const [mainTab, setMainTab] = useState<SettingsMainTab>('basic')
+  const [basicSubTab, setBasicSubTab] = useState<BasicSettingsSubTab>('directory')
   const [modelTab, setModelTab] = useState<ModelServiceKind>('vision')
   const [installedManifest, setInstalledManifest] = useState<ProviderManifest | null>(null)
   const [testingKind, setTestingKind] = useState<ModelServiceKind | null>(null)
@@ -483,6 +610,7 @@ function SettingsPanel() {
   const [openingThreeViewLocation, setOpeningThreeViewLocation] = useState(false)
   const [pickingDataRoot, setPickingDataRoot] = useState(false)
   const [openingDataRoot, setOpeningDataRoot] = useState(false)
+  const [savingCoordinateConfig, setSavingCoordinateConfig] = useState(false)
 
   useEffect(() => {
     const load = async () => {
@@ -518,12 +646,6 @@ function SettingsPanel() {
         }
       }
 
-      setDraft(nextDraft)
-      setInstalledManifest(providerInfo?.manifest || null)
-      setIsBuiltinDefault(Boolean(providerInfo?.isBuiltinDefault))
-      setCharacterStorageDirectory(storageInfo?.referenceDirectory || '')
-      setDataRootInfo(loadedDataRootInfo || null)
-
       if (loadedDataRootInfo?.dataRootDirectory) {
         nextDraft = {
           ...nextDraft,
@@ -533,6 +655,12 @@ function SettingsPanel() {
           }
         }
       }
+
+      setDraft(nextDraft)
+      setInstalledManifest(providerInfo?.manifest || null)
+      setIsBuiltinDefault(Boolean(providerInfo?.isBuiltinDefault))
+      setCharacterStorageDirectory(storageInfo?.referenceDirectory || '')
+      setDataRootInfo(loadedDataRootInfo || null)
     }
 
     void load()
@@ -671,6 +799,7 @@ function SettingsPanel() {
           apiKey: config.apiKey,
           defaultModel: effectiveModel,
           baseURL: config.baseURL,
+          useFullEndpoint: config.useFullEndpoint,
           protocol: config.protocol,
           authMode: config.authMode
         })
@@ -942,8 +1071,28 @@ function SettingsPanel() {
     }
   }, [])
 
+  const handleSaveCoordinateConfig = useCallback(async () => {
+    setSavingCoordinateConfig(true)
+    try {
+      const nextSettings = await persistSettings({
+        general: {
+          coordinateConfig: draft.general.coordinateConfig
+        }
+      })
+
+      if (!nextSettings) {
+        return
+      }
+
+      await window.electron?.invoke('engine:updateConfig', nextSettings)
+      showToast(t('settings.basic.coordinates.saved'), 'success')
+    } finally {
+      setSavingCoordinateConfig(false)
+    }
+  }, [draft.general.coordinateConfig, persistSettings])
+
   const activeModelService = draft.modelServices[modelTab]
-  const showSettingsFooter = mainTab === 'models' || mainTab === 'roles'
+  const showSettingsFooter = mainTab === 'basic' || mainTab === 'models' || mainTab === 'roles'
 
   return (
     <div className="slide-up settings-panel">
@@ -978,12 +1127,23 @@ function SettingsPanel() {
       <div className="settings-panel-body">
         {mainTab === 'basic' ? (
           <BasicSettingsCard
+            activeSubTab={basicSubTab}
             dataRootInfo={dataRootInfo}
             dataRootDirectory={draft.general.dataRootDirectory}
-            pickingDataRoot={pickingDataRoot}
-            openingDataRoot={openingDataRoot}
-            onPickDataRootDirectory={() => void handlePickDataRootDirectory()}
-            onOpenDataRootDirectory={() => void handleOpenDataRootDirectory()}
+            coordinateConfig={draft.general.coordinateConfig}
+            onSubTabChange={setBasicSubTab}
+            onCoordinateChange={(key, value) =>
+              updateDraft((current) => ({
+                ...current,
+                general: {
+                  ...current.general,
+                  coordinateConfig: {
+                    ...createDefaultCoordinateConfig(current.general.coordinateConfig),
+                    [key]: value
+                  }
+                }
+              }))
+            }
           />
         ) : mainTab === 'models' ? (
           <ModelServiceCard
@@ -1046,7 +1206,9 @@ function SettingsPanel() {
                 const nextModelValue = String(value || '').trim()
                 const nextModels = nextModelValue
                   ? Array.from(
-                      new Set([nextModelValue, ...current.modelServices.chat.models].filter(Boolean))
+                      new Set(
+                        [nextModelValue, ...current.modelServices.chat.models].filter(Boolean)
+                      )
                     )
                   : current.modelServices.chat.models
 
@@ -1104,7 +1266,10 @@ function SettingsPanel() {
                 <button
                   className="btn btn-secondary"
                   onClick={() => void handleTestModelService(modelTab)}
-                  disabled={testingKind === modelTab || !supportsConnectionTest(modelTab, activeModelService.protocol)}
+                  disabled={
+                    testingKind === modelTab ||
+                    !supportsConnectionTest(modelTab, activeModelService.protocol)
+                  }
                 >
                   {testingKind === modelTab
                     ? t('settings.testConnection.testing')
@@ -1117,13 +1282,48 @@ function SettingsPanel() {
                   {t('settings.model.save')}
                 </button>
               </div>
-            ) : (
+            ) : mainTab === 'roles' ? (
               <div className="settings-actions settings-actions-global">
                 <button
                   className="btn btn-primary btn-large"
                   onClick={() => void handleSaveCharacterProfile()}
                 >
                   {t('settings.character.save')}
+                </button>
+              </div>
+            ) : basicSubTab === 'directory' ? (
+              <div className="settings-actions settings-actions-global">
+                <button
+                  className="btn btn-primary"
+                  type="button"
+                  onClick={() => void handlePickDataRootDirectory()}
+                  disabled={pickingDataRoot}
+                >
+                  {pickingDataRoot
+                    ? t('settings.basic.dataRoot.picking')
+                    : t('settings.basic.dataRoot.pick')}
+                </button>
+                <button
+                  className="btn btn-secondary"
+                  type="button"
+                  onClick={() => void handleOpenDataRootDirectory()}
+                  disabled={openingDataRoot}
+                >
+                  {openingDataRoot
+                    ? t('settings.basic.dataRoot.opening')
+                    : t('settings.basic.dataRoot.open')}
+                </button>
+              </div>
+            ) : (
+              <div className="settings-actions settings-actions-global">
+                <button
+                  className="btn btn-primary btn-large"
+                  onClick={() => void handleSaveCoordinateConfig()}
+                  disabled={savingCoordinateConfig}
+                >
+                  {savingCoordinateConfig
+                    ? t('settings.basic.coordinates.saving')
+                    : t('settings.basic.coordinates.save')}
                 </button>
               </div>
             )}
@@ -1227,9 +1427,7 @@ function ModelServiceCard({
     shouldShowProviderSection && providerManifest
       ? providerManifest.configSchema.properties.model || null
       : null
-  const providerExposesModelField = Boolean(
-    providerModelField
-  )
+  const providerExposesModelField = Boolean(providerModelField)
   const apiKeyHint =
     kind === 'vision'
       ? t('settings.visionApiKey.hint')
@@ -1361,7 +1559,9 @@ function ModelServiceCard({
                     className="btn btn-ghost model-table-remove"
                     type="button"
                     onClick={() => {
-                      const nextRows = candidateModelRows.filter((_, itemIndex) => itemIndex !== index)
+                      const nextRows = candidateModelRows.filter(
+                        (_, itemIndex) => itemIndex !== index
+                      )
                       onChange(buildModelListPatch(nextRows, config.defaultModel))
                     }}
                   >
@@ -1402,15 +1602,31 @@ function ModelServiceCard({
             <label className="form-label">{t('settings.model.baseUrl')}</label>
             <HintTooltip content={baseUrlHint} align="start" />
           </div>
-          <input
-            className="form-input"
-            value={config.baseURL}
-            onChange={(event) => onChange({ baseURL: event.target.value })}
-            placeholder={
-              kind === 'vision' ? DEFAULT_SERVICE_BASE_URL : t('settings.model.baseUrl.placeholder')
-            }
-            autoComplete="off"
-          />
+          <div className="endpoint-input-wrap">
+            <input
+              className="form-input endpoint-input"
+              value={config.baseURL}
+              onChange={(event) => onChange({ baseURL: event.target.value })}
+              placeholder={
+                kind === 'vision'
+                  ? DEFAULT_SERVICE_BASE_URL
+                  : t('settings.model.baseUrl.placeholder')
+              }
+              autoComplete="off"
+            />
+            <label className="endpoint-toggle">
+              <input
+                className="endpoint-toggle-input"
+                type="checkbox"
+                checked={config.useFullEndpoint}
+                onChange={(event) => onChange({ useFullEndpoint: event.target.checked })}
+              />
+              <span className="endpoint-toggle-label">{t('settings.model.baseUrl.fullEndpoint')}</span>
+              <span className="endpoint-toggle-track" aria-hidden="true">
+                <span className="endpoint-toggle-thumb" />
+              </span>
+            </label>
+          </div>
         </div>
 
         <div className="form-group">
@@ -1418,19 +1634,11 @@ function ModelServiceCard({
             <label className="form-label">{t('settings.model.protocol')}</label>
             <HintTooltip content={protocolHint} align="start" />
           </div>
-          <select
-            className="form-input"
+          <ProtocolSelect
             value={config.protocol}
-            onChange={(event) =>
-              onChange({ protocol: event.target.value as ModelServiceProtocolSetting })
-            }
-          >
-            {protocolOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {t(option.labelKey)}
-              </option>
-            ))}
-          </select>
+            options={protocolOptions}
+            onChange={(value) => onChange({ protocol: value })}
+          />
         </div>
 
         <div className="form-group">
@@ -1534,10 +1742,7 @@ function ModelServiceCard({
             <div className="form-section-block">
               <div className="card-title-row">
                 <div className="card-title">{t('settings.model.selfieReference.title')}</div>
-                <HintTooltip
-                  content={t('settings.model.selfieReference.hint')}
-                  align="start"
-                />
+                <HintTooltip content={t('settings.model.selfieReference.hint')} align="start" />
               </div>
 
               <label className="checkbox-field">
@@ -1564,7 +1769,9 @@ function ModelServiceCard({
               </div>
 
               <div className="form-group">
-                <label className="form-label">{t('settings.model.selfieReference.instruction')}</label>
+                <label className="form-label">
+                  {t('settings.model.selfieReference.instruction')}
+                </label>
                 <textarea
                   className="form-input"
                   rows={4}
@@ -1576,9 +1783,6 @@ function ModelServiceCard({
             </div>
           </>
         ) : null}
-        </div>
-
-        <div className="settings-card-sticky-actions">
       </div>
 
       {kind === 'image' || kind === 'video' || kind === 'audio' ? (

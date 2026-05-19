@@ -1,19 +1,19 @@
 ---
-name: zostar_flux_agent
+name: himind_agent
 description: >
-  控制 ZoStar-Flux 桌面智能体的启动、暂停和状态查询。
-  当用户需要启动 / 暂停 ZoStar-Flux 消息自动回复智能体，或查询其运行状态时使用此 skill。
+  控制 HIMind 桌面智能体的启动、暂停和状态查询。
+  当用户需要启动 / 暂停 HIMind 消息自动回复智能体，或查询其运行状态时使用此 skill。
   智能体应用需要提前启动并保持运行。
-metadata: {"openclaw":{"emoji":"👁️","requires":{"os":["macos","windows"]}}}
+metadata: { 'openclaw': { 'emoji': '👁️', 'requires': { 'os': ['macos', 'windows'] } } }
 ---
 
-# ZoStar-Flux Agent 控制 Skill
+# HIMind Agent 控制 Skill
 
-本 skill 通过本地 HTTP API 控制 ZoStar-Flux 桌面智能体。API 仅监听 `127.0.0.1:12680`。
+本 skill 通过本地 HTTP API 控制 HIMind 桌面智能体。API 仅监听 `127.0.0.1:12680`。
 
 ## 前置条件
 
-- ZoStar-Flux 桌面客户端必须已经启动并运行
+- HIMind 桌面客户端必须已经启动并运行
 - 已在「设置」中填写视觉接口密钥 (Vision API Key)
 - 已安装并配置好聊天 Provider
 
@@ -26,6 +26,7 @@ curl -s http://127.0.0.1:12680/skill/status
 ```
 
 **响应：**
+
 - `{ "ok": true, "status": "running" }` — 智能体正在运行
 - `{ "ok": true, "status": "stopped" }` — 智能体已停止
 
@@ -36,6 +37,7 @@ curl -s -X POST http://127.0.0.1:12680/skill/start
 ```
 
 **响应：**
+
 - `{ "ok": true }` — 启动成功
 - `{ "ok": false, "error": "<error_code>", "message": "<details>" }` — 启动失败
 
@@ -56,6 +58,7 @@ curl -s -X POST http://127.0.0.1:12680/skill/pause
 ```
 
 **响应：**
+
 - `{ "ok": true }` — 暂停成功
 - `{ "ok": false, "error": "<error_code>", "message": "<details>" }` — 暂停失败
 

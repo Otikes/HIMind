@@ -8,7 +8,13 @@ export interface BundledChatModelProviderConfig {
   apiKey: string
   model: string
   baseURL: string
-  protocol: 'auto' | 'openai-chat' | 'anthropic-messages' | 'gemini-generate-content'
+  useFullEndpoint?: boolean
+  protocol:
+    | 'auto'
+    | 'openai-chat'
+    | 'openai-responses'
+    | 'anthropic-messages'
+    | 'gemini-generate-content'
   authMode: 'auto' | 'bearer' | 'authorization' | 'x-api-key' | 'api-key' | 'x-goog-api-key'
   systemPrompt?: string
   imageSystemPrompt?: string
@@ -88,6 +94,7 @@ export function createBundledChatModelProvider(
     apiKey: config.apiKey,
     model: config.model,
     baseURL: config.baseURL,
+    useFullEndpoint: config.useFullEndpoint,
     protocol: config.protocol,
     authMode: config.authMode,
     systemPrompt: config.systemPrompt || DEFAULT_PROMPT
@@ -387,7 +394,7 @@ function buildPlannerPrompt({
     ? `已启用自拍三视图策略。触发关键词：${imageService.selfieReference.triggerKeywords.join('、')}。附加要求：${imageService.selfieReference.instruction}`
     : '未启用自拍三视图策略。'
 
-  return `你是 ZoStar-Flux 的对话规划智能体。你会看到一张微信/企业微信聊天窗口截图，需要判断最新消息应该执行什么动作。
+  return `你是 HIMind 的对话规划智能体。你会看到一张微信/企业微信聊天窗口截图，需要判断最新消息应该执行什么动作。
 
 基础聊天风格要求：
 ${systemPrompt}
@@ -508,7 +515,7 @@ function buildImageIntentPrompt({
     ? `已启用自拍三视图策略。触发关键词：${imageService.selfieReference.triggerKeywords.join('、')}。附加要求：${imageService.selfieReference.instruction}`
     : '未启用自拍三视图策略。'
 
-  return `你是 ZoStar-Flux 的图片请求识别智能体。你只负责判断微信/企业微信截图中“当前聊天最新一轮”是否在索要图片，并输出图片任务规划 JSON。
+  return `你是 HIMind 的图片请求识别智能体。你只负责判断微信/企业微信截图中“当前聊天最新一轮”是否在索要图片，并输出图片任务规划 JSON。
 
 基础聊天风格（只用于 caption 口吻参考）：
 ${systemPrompt}
@@ -565,7 +572,6 @@ ${selfieReference}
 
 /**
  * 归一化图片兜底识别结果。
- * 作者：ZoStar
  * 如果模型 reason 已说明“不是索要图片”，即便它误填了 imageTask，也要按非生图处理。
  */
 function normalizeImageRequestIntent(raw: Record<string, unknown>): ImageRequestIntent {
@@ -627,10 +633,7 @@ function normalizeImageRequestIntent(raw: Record<string, unknown>): ImageRequest
           ),
           caption: readString(
             rawTask.caption,
-            readString(
-              raw.replyText,
-              isUnsafeAlternative ? DEFAULT_SAFE_ALTERNATIVE_CAPTION : ''
-            )
+            readString(raw.replyText, isUnsafeAlternative ? DEFAULT_SAFE_ALTERNATIVE_CAPTION : '')
           )
         }
       : undefined
@@ -718,7 +721,10 @@ function completeImageTaskDefaults(
     ...imageTask,
     isSelfie: imageTask.isSelfie || inferredKind === 'selfie',
     includeCharacter:
-      imageTask.includeCharacter || imageTask.isSelfie || inferredKind === 'selfie' || inferredKind === 'character'
+      imageTask.includeCharacter ||
+      imageTask.isSelfie ||
+      inferredKind === 'selfie' ||
+      inferredKind === 'character'
   }
   const shouldUseCharacter = normalizedTask.includeCharacter || normalizedTask.isSelfie
   if (!shouldUseCharacter) {
@@ -776,7 +782,16 @@ function buildDefaultWardrobe(
   hairAccessory: string
 } {
   const normalized = context.toLowerCase()
-  const isOutdoor = matchesAny(normalized, ['街', '户外', '公园', '海边', '旅行', '夜景', 'city', 'street'])
+  const isOutdoor = matchesAny(normalized, [
+    '街',
+    '户外',
+    '公园',
+    '海边',
+    '旅行',
+    '夜景',
+    'city',
+    'street'
+  ])
   const isFullBody = matchesAny(normalized, [
     '全身',
     '穿搭',
@@ -883,7 +898,10 @@ async function rewriteUnsafeImagePlan({
       {
         action: 'generate_image',
         reason: `${plan.reason}；原始需求已改写为安全替代图：${safetyReason}`,
-        replyText: readString(raw.replyText, rewrittenTask.caption || DEFAULT_SAFE_ALTERNATIVE_CAPTION),
+        replyText: readString(
+          raw.replyText,
+          rewrittenTask.caption || DEFAULT_SAFE_ALTERNATIVE_CAPTION
+        ),
         imageTask: rewrittenTask
       },
       config.characterProfile
@@ -960,13 +978,7 @@ ${JSON.stringify(fallbackTask, null, 2)}
 function buildSafeAlternativeImageTask(
   source?: NonNullable<PlannedConversationAction['imageTask']>
 ): NonNullable<PlannedConversationAction['imageTask']> {
-  const context = [
-    source?.summary,
-    source?.shotType,
-    source?.scene,
-    source?.pose,
-    source?.prompt
-  ]
+  const context = [source?.summary, source?.shotType, source?.scene, source?.pose, source?.prompt]
     .map((item) => item?.trim())
     .filter(Boolean)
     .join('；')
@@ -991,7 +1003,8 @@ function buildSafeAlternativeImageTask(
         jewelry: '',
         hairAccessory: '',
         aspectRatio: '16:9',
-        prompt: '高质量真实摄影风格的海边旅行风景照，蓝色海面，细软沙滩，干净天空，自然光，构图开阔，画面清爽，适合聊天分享',
+        prompt:
+          '高质量真实摄影风格的海边旅行风景照，蓝色海面，细软沙滩，干净天空，自然光，构图开阔，画面清爽，适合聊天分享',
         caption: DEFAULT_SAFE_ALTERNATIVE_CAPTION
       }
     }
@@ -1010,7 +1023,8 @@ function buildSafeAlternativeImageTask(
         jewelry: '',
         hairAccessory: '',
         aspectRatio: '16:9',
-        prompt: '高质量真实摄影风格的城市夜景旅行照片，温暖灯光，街景纵深，画面干净，有旅行氛围，适合聊天分享',
+        prompt:
+          '高质量真实摄影风格的城市夜景旅行照片，温暖灯光，街景纵深，画面干净，有旅行氛围，适合聊天分享',
         caption: DEFAULT_SAFE_ALTERNATIVE_CAPTION
       }
     }
@@ -1029,7 +1043,8 @@ function buildSafeAlternativeImageTask(
         jewelry: '',
         hairAccessory: '',
         aspectRatio: '16:9',
-        prompt: '高质量真实摄影风格的山林旅行风景照，山林步道，远处山景，自然光，空气清透，构图开阔，适合聊天分享',
+        prompt:
+          '高质量真实摄影风格的山林旅行风景照，山林步道，远处山景，自然光，空气清透，构图开阔，适合聊天分享',
         caption: DEFAULT_SAFE_ALTERNATIVE_CAPTION
       }
     }
@@ -1047,7 +1062,8 @@ function buildSafeAlternativeImageTask(
       jewelry: '',
       hairAccessory: '',
       aspectRatio: source?.aspectRatio || '4:3',
-      prompt: '高质量真实摄影风格的日常生活氛围照片，场景干净温暖，光线自然，主体清晰，适合聊天分享',
+      prompt:
+        '高质量真实摄影风格的日常生活氛围照片，场景干净温暖，光线自然，主体清晰，适合聊天分享',
       caption: DEFAULT_SAFE_ALTERNATIVE_CAPTION
     }
   }
@@ -1065,7 +1081,8 @@ function buildSafeAlternativeImageTask(
     jewelry: '小号耳钉和细项链，轻量自然点缀',
     hairAccessory: '无明显发饰或简洁小发夹',
     aspectRatio: source?.aspectRatio || (source?.isSelfie ? '9:16' : '3:4'),
-    prompt: '成年人角色的高质量真实生活照片，自然光，完整得体日常穿搭，表情轻松，背景整洁温暖，画面真实自然，适合聊天分享',
+    prompt:
+      '成年人角色的高质量真实生活照片，自然光，完整得体日常穿搭，表情轻松，背景整洁温暖，画面真实自然，适合聊天分享',
     caption: DEFAULT_SAFE_ALTERNATIVE_CAPTION
   }
 }
@@ -1518,7 +1535,7 @@ function inferImageKind(
   const taskObject = asObject(task)
   const text = collectImageIntentText(taskObject, reason, replyText)
 
-  // 作者：ZoStar：优先相信否定语义，防止“？”、“什么意思”等普通追问被兜底改成自拍生图。
+  // 优先相信否定语义，防止“？”、“什么意思”等普通追问被兜底改成自拍生图。
   if (hasNegatedImageRequest(text)) {
     return 'none'
   }
@@ -1681,7 +1698,6 @@ function collectImageIntentText(
 
 /**
  * 捕捉图片请求的否定判断。
- * 作者：ZoStar
  * 用在模型输出自相矛盾时兜底纠偏，例如 reason 说“不是在索要照片”但字段却填了 shouldGenerateImage=true。
  */
 function hasNegatedImageRequest(value: string): boolean {

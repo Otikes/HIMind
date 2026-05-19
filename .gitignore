@@ -31,7 +31,7 @@ test-screenshot*.png
 test-screenshot.png
 
 # Local runtime data
-ZoStar-Flux-data/
+HIMind-data/
 *.sqlite
 *.sqlite-*
 *.sqlite.bak-*

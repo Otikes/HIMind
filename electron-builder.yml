@@ -1,9 +1,15 @@
-appId: com.zostar.flux
-productName: ZoStar-Flux
+appId: com.himind.app
+productName: HIMind
 directories:
   buildResources: build
 files:
   - '!**/.vscode/*'
+  - '!**/.claude/**'
+  - '!HIMind-data/**'
+  - '!output/**'
+  - '!**/*.sqlite'
+  - '!**/*.sqlite-*'
+  - '!**/*.sqlite.bak-*'
   - '!src/*'
   - '!electron.vite.config.{js,ts,mjs,cjs}'
   - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
@@ -12,8 +18,10 @@ files:
 asarUnpack:
   - resources/**
 win:
-  executableName: ZoStar-Flux
+  executableName: HIMind
 nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
   artifactName: ${productName}-${version}-setup.${ext}
   shortcutName: ${productName}
   uninstallDisplayName: ${productName}
@@ -22,7 +30,7 @@ mac:
   entitlementsInherit: build/entitlements.mac.plist
   notarize: false
 dmg:
-  artifactName: ${name}-${version}.${ext}
+  artifactName: ${productName}-${version}.${ext}
 linux:
   target:
     - AppImage
@@ -30,5 +38,5 @@ linux:
     - deb
   category: Utility
 appImage:
-  artifactName: ${name}-${version}.${ext}
+  artifactName: ${productName}-${version}.${ext}
 npmRebuild: false

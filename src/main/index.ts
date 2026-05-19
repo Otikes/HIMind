@@ -1,6 +1,6 @@
 import { app, shell, BrowserWindow, ipcMain, Menu, nativeImage, screen, Tray } from 'electron'
 import { writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve as resolvePath } from 'node:path'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import { AIClient } from '../core/ai-client'
@@ -100,6 +100,8 @@ const FLOATING_WINDOW_WIDTH = 380
 const FLOATING_WINDOW_HEIGHT = 440
 
 installSafeMainProcessLogging()
+app.setName('HIMind')
+app.setPath('userData', join(app.getPath('appData'), 'HIMind'))
 
 function createMainWindow(): BrowserWindow {
   const initialWindowState = resolveInitialMainWindowState()
@@ -110,7 +112,7 @@ function createMainWindow(): BrowserWindow {
     minHeight: MAIN_WINDOW_MIN_HEIGHT,
     show: false,
     autoHideMenuBar: true,
-    title: 'ZoStar-Flux',
+    title: 'HIMind',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 12, y: 12 },
     backgroundColor: '#eef3f6',
@@ -270,7 +272,7 @@ function createTray(): Tray {
     process.platform === 'win32' ? trayIcon.resize({ width: 16, height: 16 }) : trayIcon
 
   appTray = new Tray(resolvedIcon)
-  appTray.setToolTip('ZoStar-Flux')
+  appTray.setToolTip('HIMind')
   appTray.setContextMenu(
     Menu.buildFromTemplate([
       {
@@ -340,7 +342,7 @@ function installWindowDiagnostics(window: BrowserWindow, label: string): void {
         void window.webContents
           .capturePage()
           .then((image) => {
-            const outputPath = join(app.getPath('temp'), 'zostar-floating-debug.png')
+            const outputPath = join(app.getPath('temp'), 'himind-floating-debug.png')
             writeFileSync(outputPath, image.toPNG())
             console.log(`[Window:${label}] capture ${outputPath}`)
           })
@@ -559,7 +561,7 @@ function clearFloatingWindowGlass(window: BrowserWindow): void {
 }
 
 app.whenReady().then(async () => {
-  electronApp.setAppUserModelId('com.zostar.flux')
+  electronApp.setAppUserModelId('com.himind.app')
   storage = createAppStorage(getDataRootInfo().databaseDirectory)
   createTray()
 
@@ -605,8 +607,12 @@ function registerIpcHandlers(): void {
   })
 
   ipcMain.handle('settings:set', async (_event, patch: AppSettingsPatch) => {
-    if (patch?.general?.dataRootDirectory?.trim()) {
-      const info = setConfiguredDataRootDirectory(patch.general.dataRootDirectory)
+    const requestedDataRootDirectory = patch?.general?.dataRootDirectory?.trim()
+    if (
+      requestedDataRootDirectory &&
+      !sameResolvedPath(requestedDataRootDirectory, getDataRootInfo().dataRootDirectory)
+    ) {
+      const info = setConfiguredDataRootDirectory(requestedDataRootDirectory)
       const current = storage
       storage = createAppStorage(info.databaseDirectory)
       current?.close()
@@ -633,16 +639,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('dataRoot:pickDirectory', async (event) => {
     const ownerWindow = BrowserWindow.fromWebContents(event.sender)
-    const result = await pickDataRootDirectory(ownerWindow)
-    if (!result.success || result.canceled || !result.info) {
-      return result
-    }
-
-    const current = storage
-    storage = createAppStorage(result.info.databaseDirectory)
-    current?.close()
-
-    return result
+    return await pickDataRootDirectory(ownerWindow)
   })
 
   ipcMain.handle('dataRoot:applyDirectory', async (_event, payload?: unknown) => {
@@ -788,15 +785,49 @@ function registerIpcHandlers(): void {
     return { success: true }
   })
 
+  ipcMain.handle('system:getCursorPosition', async () => {
+    const logical = screen.getCursorScreenPoint()
+    const display = screen.getDisplayMatching({
+      x: logical.x,
+      y: logical.y,
+      width: 1,
+      height: 1
+    })
+    const scaleFactor = display?.scaleFactor || 1
+    const action =
+      process.platform === 'win32'
+        ? {
+            x: Math.round(logical.x * scaleFactor),
+            y: Math.round(logical.y * scaleFactor)
+          }
+        : {
+            x: Math.round(logical.x),
+            y: Math.round(logical.y)
+          }
+
+    return {
+      x: action.x,
+      y: action.y,
+      action,
+      logical: {
+        x: Math.round(logical.x),
+        y: Math.round(logical.y)
+      },
+      scaleFactor
+    }
+  })
+
   ipcMain.handle('engine:updateConfig', async (_event, config?: unknown) => {
     const settings = resolveSettings(config)
     const visionConfig = settings.modelServices.vision
 
     if (runtimeDevice) {
+      runtimeDevice.setCoordinateConfig(settings.general.coordinateConfig)
       runtimeDevice.setVisionConfig({
         apiKey: visionConfig.apiKey,
         model: visionConfig.defaultModel,
         baseURL: visionConfig.baseURL,
+        useFullEndpoint: visionConfig.useFullEndpoint,
         protocol: toTextCompatibleProtocol(visionConfig.protocol, settings.vision.protocol),
         authMode: visionConfig.authMode
       })
@@ -831,6 +862,7 @@ function registerIpcHandlers(): void {
       fallback.defaultModel ||
       DEFAULT_MODEL_NAME
     const baseURL = readString(rawConfig.baseURL, fallback.baseURL || DEFAULT_SERVICE_BASE_URL)
+    const useFullEndpoint = readBoolean(rawConfig.useFullEndpoint, fallback.useFullEndpoint)
     const authMode = readStringSetting(rawConfig.authMode, fallback.authMode || 'auto')
 
     if (kind === 'image') {
@@ -842,6 +874,7 @@ function registerIpcHandlers(): void {
           defaultModel: model,
           models: [model],
           baseURL,
+          useFullEndpoint,
           protocol,
           authMode
         })
@@ -855,6 +888,7 @@ function registerIpcHandlers(): void {
       apiKey,
       model,
       baseURL,
+      useFullEndpoint,
       protocol,
       authMode
     })
@@ -889,10 +923,12 @@ async function startEngineCore(rawConfig?: unknown): Promise<SkillStartResult> {
 
     const device = new RPADevice()
     device.setAppType(appType)
+    device.setCoordinateConfig(settings.general.coordinateConfig)
     device.setVisionConfig({
       apiKey: visionConfig.apiKey,
       model: visionConfig.defaultModel || DEFAULT_MODEL_NAME,
       baseURL: visionConfig.baseURL || DEFAULT_SERVICE_BASE_URL,
+      useFullEndpoint: visionConfig.useFullEndpoint,
       protocol: toTextCompatibleProtocol(visionConfig.protocol, settings.vision.protocol),
       authMode: visionConfig.authMode || 'auto'
     })
@@ -953,6 +989,7 @@ async function createProviderFromSettings(settings: AppSettings): Promise<Loaded
     ...settings.modelServices.image,
     apiKey: settings.modelServices.image.apiKey || chatConfig.apiKey,
     baseURL: settings.modelServices.image.baseURL || chatConfig.baseURL,
+    useFullEndpoint: settings.modelServices.image.useFullEndpoint,
     authMode: settings.modelServices.image.authMode || chatConfig.authMode
   }
 
@@ -961,6 +998,7 @@ async function createProviderFromSettings(settings: AppSettings): Promise<Loaded
       apiKey: chatConfig.apiKey,
       model: chatConfig.defaultModel || DEFAULT_MODEL_NAME,
       baseURL: chatConfig.baseURL,
+      useFullEndpoint: chatConfig.useFullEndpoint,
       protocol: toTextCompatibleProtocol(chatConfig.protocol, settings.vision.protocol),
       authMode: chatConfig.authMode,
       systemPrompt:
@@ -991,6 +1029,7 @@ async function createProviderFromSettings(settings: AppSettings): Promise<Loaded
         apiKey: chatConfig.apiKey,
         model: settings.chatProvider.config?.model || chatConfig.defaultModel,
         baseURL: chatConfig.baseURL,
+        useFullEndpoint: chatConfig.useFullEndpoint,
         protocol: toTextCompatibleProtocol(chatConfig.protocol, settings.vision.protocol),
         authMode: chatConfig.authMode,
         systemPrompt:
@@ -1054,6 +1093,7 @@ function resolveStopStatus(reason?: string): EngineStatus {
     case 'bootstrap_failed':
     case 'runtime_error':
     case 'start_failed':
+    case 'chat_entrance_unverified':
       return 'error'
     default:
       return 'idle'
@@ -1085,6 +1125,10 @@ function readString(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback
 }
 
+function readBoolean(value: unknown, fallback = false): boolean {
+  return typeof value === 'boolean' ? value : fallback
+}
+
 function readStringSetting<T extends string>(value: unknown, fallback: T): T {
   return typeof value === 'string' ? (value as T) : fallback
 }
@@ -1095,6 +1139,7 @@ function toTextCompatibleProtocol(
 ): TextCompatibleProtocolSetting {
   switch (value) {
     case 'openai-chat':
+    case 'openai-responses':
     case 'anthropic-messages':
     case 'gemini-generate-content':
     case 'auto':
@@ -1110,6 +1155,7 @@ function toModelServiceProtocol(
 ): ModelServiceProtocolSetting {
   switch (value) {
     case 'openai-chat':
+    case 'openai-responses':
     case 'anthropic-messages':
     case 'gemini-generate-content':
     case 'openai-images':
@@ -1142,6 +1188,14 @@ function readModelServiceKind(value: unknown): ModelServiceKind {
 
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function sameResolvedPath(left: string, right: string): boolean {
+  const normalizedLeft = resolvePath(left)
+  const normalizedRight = resolvePath(right)
+  return process.platform === 'win32'
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight
 }
 
 const skillEngineController: SkillEngineController = {

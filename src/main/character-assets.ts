@@ -82,7 +82,10 @@ export async function clearCharacterThreeViewImage(): Promise<void> {
   )
 }
 
-export async function openCharacterStorageDirectory(): Promise<{ success: boolean; error?: string }> {
+export async function openCharacterStorageDirectory(): Promise<{
+  success: boolean
+  error?: string
+}> {
   const storage = getCharacterStorageInfo()
   await mkdir(storage.referenceDirectory, { recursive: true })
   const error = await shell.openPath(storage.referenceDirectory)
@@ -92,12 +95,8 @@ export async function openCharacterStorageDirectory(): Promise<{ success: boolea
 export async function revealCharacterThreeViewImage(
   filePath?: string
 ): Promise<{ success: boolean; error?: string }> {
-  const targetPath = String(filePath || '').trim()
-  if (!targetPath) {
-    return { success: false, error: '尚未上传三视图拼图' }
-  }
-
   try {
+    const targetPath = resolveReferenceFilePath(filePath)
     await access(targetPath)
     shell.showItemInFolder(targetPath)
     return { success: true }
@@ -118,8 +117,9 @@ export async function readCharacterThreeViewPreview(
   }
 
   try {
-    const bytes = await readFile(targetPath)
-    const mimeType = detectMimeType(targetPath)
+    const safePath = resolveReferenceFilePath(targetPath)
+    const bytes = await readFile(safePath)
+    const mimeType = detectMimeType(safePath)
     return {
       success: true,
       dataUrl: `data:${mimeType};base64,${Buffer.from(bytes).toString('base64')}`
@@ -133,8 +133,35 @@ export async function readCharacterThreeViewPreview(
 }
 
 function normalizeExtension(extension: string): string {
-  const normalized = String(extension || '').trim().toLowerCase()
+  const normalized = String(extension || '')
+    .trim()
+    .toLowerCase()
   return normalized || '.png'
+}
+
+function resolveReferenceFilePath(filePath?: string): string {
+  const rawPath = String(filePath || '').trim()
+  if (!rawPath) {
+    throw new Error('尚未上传三视图拼图')
+  }
+
+  const targetPath = path.resolve(rawPath)
+  const referenceRoot = path.resolve(getCharacterStorageInfo().referenceDirectory)
+  const normalizedTarget = normalizePathForComparison(targetPath)
+  const normalizedRoot = normalizePathForComparison(referenceRoot)
+  if (
+    normalizedTarget !== normalizedRoot &&
+    !normalizedTarget.startsWith(`${normalizedRoot}${path.sep}`)
+  ) {
+    throw new Error('三视图文件不在角色参考目录内')
+  }
+
+  return targetPath
+}
+
+function normalizePathForComparison(targetPath: string): string {
+  const resolved = path.resolve(targetPath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
 function detectMimeType(filePath: string): string {

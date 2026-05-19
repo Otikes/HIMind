@@ -1,4 +1,5 @@
 import { RPADevice } from './rpa-device'
+import type { ClickActionResult } from './device'
 import { clearLayoutCache, getInputAreaFromCache, getLayoutCache } from './rpa/vision-utils'
 import { ChannelContext, ChannelSession, ProviderEvent, SessionEvent } from './session-types'
 
@@ -160,14 +161,7 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
         break
 
       case 'check_unread': {
-        const diffResult = await this.device.hasChatAreaChanged()
-        if (!ctx.host.isRunning()) return
-        if (diffResult.hasDiff) {
-          ctx.host.log('thinking', '检测到当前对话有新消息')
-          ctx.host.enqueue({ type: 'observe_chat' })
-          break
-        }
-
+        // 先查左侧聊天入口红点。只要聊天气泡有未读，就必须先进入聊天列表，不能被右侧聊天区 diff 截走。
         const unreadResult = await this.device.hasUnreadMessage({
           bypassScreenshotCache: true
         })
@@ -183,6 +177,14 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
         }
 
         if (!unreadResult.hasUnread) {
+          const diffResult = await this.device.hasChatAreaChanged()
+          if (!ctx.host.isRunning()) return
+          if (diffResult.hasDiff) {
+            ctx.host.log('thinking', '左侧聊天入口无未读红点，检测到当前对话有新消息')
+            ctx.host.enqueue({ type: 'observe_chat' })
+            break
+          }
+
           ctx.host.enqueue({
             type: 'wait_retry',
             reason: 'no_unread',
@@ -191,18 +193,13 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
           break
         }
 
-        const chatEntranceCoords = unreadResult.chatEntranceArea?.coordinates
-        if (chatEntranceCoords) {
-          ctx.host.log('thinking', '检测到未读消息，正在切换到聊天列表')
-          await this.device.activeUnreadByClick(chatEntranceCoords, { clickCount: 1 })
-          if (!ctx.host.isRunning()) return
-          await this.sleep(500 + Math.random() * 200)
-          if (!ctx.host.isRunning()) return
+        if (this.resolveConfiguredChatEntranceCoords()) {
+          ctx.host.log('thinking', '检测到未读消息，准备按配置聊天坐标切换到聊天列表')
         } else {
-          ctx.host.log('thinking', '检测到未读消息，但聊天入口未定位，直接尝试刷新联系人列表')
+          ctx.host.log('thinking', '检测到未读消息，但未配置聊天坐标，本轮暂不切换聊天列表')
         }
 
-        const openResult = await this.tryOpenUnreadConversation(ctx, chatEntranceCoords)
+        const openResult = await this.tryOpenUnreadConversation(ctx)
         if (!ctx.host.isRunning()) return
         if (openResult === 'opened') {
           ctx.host.log('thinking', '未读会话打开成功，进入会话观察')
@@ -332,25 +329,35 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
 
   /**
    * 未读会话切换入口。
-   * 作者：ZoStar
    * 先刷新右侧聊天区基线，避免“点击聊天入口”产生的旧 diff 被误判为联系人已切换成功。
    */
   private async tryOpenUnreadConversation(
-    ctx: ChannelContext<WeChatChannelState>,
-    chatEntranceCoords?: [number, number]
+    ctx: ChannelContext<WeChatChannelState>
   ): Promise<'opened' | 'contact_not_ready' | 'open_failed'> {
+    const configuredChatCoords = this.resolveConfiguredChatEntranceCoords()
+    const chatListReady = await this.activateChatListBeforeUnreadScan(ctx)
+    if (!ctx.host.isRunning()) return 'contact_not_ready'
+    if (!chatListReady) {
+      return 'contact_not_ready'
+    }
+
     const baselineStatus = await this.device.hasChatAreaChanged()
     ctx.host.log(
       'thinking',
-      `准备打开未读会话（baseline=${baselineStatus.hasBaseline ? '已存在' : '缺失'}，hasDiff=${baselineStatus.hasDiff}，聊天入口=${chatEntranceCoords ? '已定位' : '未定位'}）`
+      `准备打开未读会话（baseline=${baselineStatus.hasBaseline ? '已存在' : '缺失'}，hasDiff=${baselineStatus.hasDiff}，聊天坐标=${configuredChatCoords ? `${configuredChatCoords[0]},${configuredChatCoords[1]}` : '未配置'}）`
     )
     if (baselineStatus.hasDiff) {
-      ctx.host.log('thinking', '切换聊天入口后右侧区域已有变化，先刷新切换基线，避免旧 diff 误判联系人已打开')
+      ctx.host.log(
+        'thinking',
+        '切换聊天入口后右侧区域已有变化，先刷新切换基线，避免旧 diff 误判联系人已打开'
+      )
     }
     const baselineReady = await this.device.setChatBaseline()
     ctx.host.log(
       'thinking',
-      baselineReady ? '已刷新未读切换基线，准备点击未读会话' : '刷新未读切换基线失败，本轮暂不切换未读会话'
+      baselineReady
+        ? '已刷新未读切换基线，准备点击未读会话'
+        : '刷新未读切换基线失败，本轮暂不切换未读会话'
     )
     if (!baselineReady) {
       ctx.host.log('skip', '右侧聊天区基线不可用，暂不点击未读会话，避免红点被清掉后无法确认切换')
@@ -372,15 +379,18 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
     }
 
     if (!contactResult.isUnread) {
-      if (chatEntranceCoords) {
-        ctx.host.log('thinking', '当前列表未直接命中未读，重新切换到聊天列表')
-        await this.device.activeUnreadByClick(chatEntranceCoords, { clickCount: 1 })
+      if (configuredChatCoords) {
+        ctx.host.log(
+          'thinking',
+          `当前列表未直接命中未读，按配置聊天坐标重新切换（${configuredChatCoords[0]},${configuredChatCoords[1]}）`
+        )
+        await this.clickConfiguredChatEntrance(configuredChatCoords)
         if (!ctx.host.isRunning()) return 'contact_not_ready'
         await this.sleep(550 + Math.random() * 250)
         if (!ctx.host.isRunning()) return 'contact_not_ready'
         this.device.clearUnreadCache()
       } else {
-        ctx.host.log('thinking', '未拿到聊天入口位置，尝试刷新当前列表检测')
+        ctx.host.log('thinking', '未配置聊天坐标，尝试刷新当前列表检测')
         await this.sleep(350)
         if (!ctx.host.isRunning()) return 'contact_not_ready'
       }
@@ -411,8 +421,8 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
         this.device.clearUnreadCache()
         await this.sleep(650)
 
-        if (chatEntranceCoords) {
-          await this.device.activeUnreadByClick(chatEntranceCoords, { clickCount: 1 })
+        if (configuredChatCoords) {
+          await this.clickConfiguredChatEntrance(configuredChatCoords)
           if (!ctx.host.isRunning()) return 'contact_not_ready'
           await this.sleep(500 + Math.random() * 200)
           if (!ctx.host.isRunning()) return 'contact_not_ready'
@@ -450,20 +460,103 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
     return await this.openUnreadConversation(ctx, contactResult.firstContactCoords)
   }
 
+  /**
+   * 打开未读会话前，必须先切到微信左侧“聊天”入口。
+   * 第一次点击会话行会让红点消失，所以真正的补点只能发生在会话行原位置；进入聊天列表这一步必须在此之前完成。
+   */
+  private async activateChatListBeforeUnreadScan(
+    ctx: ChannelContext<WeChatChannelState>
+  ): Promise<boolean> {
+    const entranceCoords = this.resolveConfiguredChatEntranceCoords()
+    if (!entranceCoords) {
+      ctx.host.log('skip', '未配置聊天坐标，暂不切换聊天列表，等待下一轮')
+      this.device.clearUnreadCache()
+      return false
+    }
+
+    ctx.host.log(
+      'thinking',
+      `先按配置切换到聊天列表入口（点击坐标=${entranceCoords[0]},${entranceCoords[1]}），再识别未读会话`
+    )
+    const clickResult = await this.clickConfiguredChatEntrance(entranceCoords)
+    if (!ctx.host.isRunning()) return false
+
+    await this.sleep(260 + Math.random() * 160)
+    if (!ctx.host.isRunning()) return false
+
+    const selectedResult = await this.device.isChatEntranceSelected(entranceCoords, {
+      bypassScreenshotCache: true
+    })
+    if (!ctx.host.isRunning()) return false
+
+    if (!selectedResult.success) {
+      const errorMessage = selectedResult.error || '未知错误'
+      ctx.host.log(
+        'error',
+        `聊天入口点击后选中态识别失败（坐标=${entranceCoords[0]},${entranceCoords[1]}，click=${this.formatClickActionResult(clickResult)}）：${errorMessage}，已停止引擎`
+      )
+      this.device.clearUnreadCache()
+      await ctx.host.stopSession('chat_entrance_unverified')
+      return false
+    }
+
+    if (!selectedResult.isSelected) {
+      const greenText =
+        selectedResult.greenPercentage === undefined
+          ? 'unknown'
+          : `${selectedResult.greenPercentage.toFixed(2)}%`
+      ctx.host.log(
+        'error',
+        `聊天入口点击后未变为绿色选中态（坐标=${entranceCoords[0]},${entranceCoords[1]}，green=${greenText}，click=${this.formatClickActionResult(clickResult)}），已停止引擎`
+      )
+      this.device.clearUnreadCache()
+      await ctx.host.stopSession('chat_entrance_unverified')
+      return false
+    }
+
+    ctx.host.log(
+      'thinking',
+      `聊天入口已确认切换为绿色选中态（green=${(selectedResult.greenPercentage || 0).toFixed(2)}%）`
+    )
+
+    // 点击聊天入口后列表内容可能刷新，清掉旧的会话行坐标，避免直接拿旧缓存点图三区域。
+    this.device.clearUnreadCache()
+    return true
+  }
+
+  private resolveConfiguredChatEntranceCoords(): [number, number] | null {
+    return this.device.getConfiguredChatEntranceCoords()
+  }
+
+  private async clickConfiguredChatEntrance(
+    coordinates: [number, number]
+  ): Promise<ClickActionResult> {
+    return await this.device.clickAt(coordinates[0], coordinates[1])
+  }
+
+  private formatClickActionResult(result: ClickActionResult): string {
+    const cursorText = result.actualCursor
+      ? `${result.actualCursor.x},${result.actualCursor.y}`
+      : 'unknown'
+    const distanceText =
+      result.distanceFromTarget === undefined ? 'unknown' : result.distanceFromTarget.toFixed(2)
+    return `reason=${result.reason},focus=${result.focusConfirmed ? 'ok' : 'failed'},target=${result.target.x},${result.target.y},cursor=${cursorText},distance=${distanceText}`
+  }
+
   private async openUnreadConversation(
     ctx: ChannelContext<WeChatChannelState>,
     firstContactCoords: [number, number]
   ): Promise<'opened' | 'open_failed'> {
     ctx.host.log(
       'thinking',
-      `正在打开未读会话（首次点击，坐标=${firstContactCoords[0]},${firstContactCoords[1]}）`
+      `正在打开未读会话（首次点击，点击坐标=${firstContactCoords[0]},${firstContactCoords[1]}）`
     )
     await this.device.clickUnreadContact(firstContactCoords, {
       clickCount: 1
     })
     if (!ctx.host.isRunning()) return 'open_failed'
 
-    // 作者：ZoStar：首次点击后先观察右侧聊天区，只有确认右侧切换才算打开成功。
+    // 首次点击后先观察右侧聊天区，只有确认右侧切换才算打开成功。
     const firstSwitchResult = await this.waitForChatPanelSwitch(ctx, 3200)
     if (!ctx.host.isRunning()) return 'open_failed'
     ctx.host.log(
@@ -485,7 +578,7 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
     })
     if (!ctx.host.isRunning()) return 'open_failed'
 
-    // 作者：ZoStar：这类情况最危险，红点可能已被清掉，但右侧仍停留在旧会话。
+    // 这类情况最危险，红点可能已被清掉，但右侧仍停留在旧会话。
     const unreadVanishedAfterFirstClick =
       (unreadRefresh.success && !unreadRefresh.isUnread) ||
       (!unreadRefresh.success && this.isMissingUnreadContactAfterClick(unreadRefresh.error))
@@ -517,7 +610,7 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
     await this.device.clickCurrentPosition({ clickCount: 1 })
     if (!ctx.host.isRunning()) return 'open_failed'
 
-    // 作者：ZoStar：补点后仍然只看右侧聊天窗是否切换，避免用红点消失误判成功。
+    // 补点后仍然只看右侧聊天窗是否切换，避免用红点消失误判成功。
     const retrySwitchResult = await this.waitForChatPanelSwitch(ctx, 2600)
     if (!ctx.host.isRunning()) return 'open_failed'
     ctx.host.log(
@@ -568,7 +661,6 @@ export class WeChatChannelSession implements ChannelSession<WeChatChannelState> 
 
   /**
    * 轮询右侧聊天区是否真的切换。
-   * 作者：ZoStar
    * 这里不读取未读红点状态，只判断聊天面板本身是否相对 baseline 发生变化。
    */
   private async waitForChatPanelSwitch(

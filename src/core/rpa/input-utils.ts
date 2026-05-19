@@ -1,5 +1,6 @@
 import { clipboard, nativeImage } from 'electron'
 import { AppType } from './types'
+import type { ClickActionReason, ClickActionResult } from '../device'
 import {
   focusWechatWindow,
   getWechatWindowState,
@@ -49,7 +50,31 @@ function assertInputActionActive(token: number | null | undefined, label: string
   }
 }
 
-// 原版 whatsapp-agent-demo 的贝塞尔曲线仿人滑动
+type MousePoint = { x: number; y: number }
+
+function getPointDistance(a: MousePoint, b: MousePoint): number {
+  return Math.hypot(a.x - b.x, a.y - b.y)
+}
+
+function getRoundedPoint(point: MousePoint): MousePoint {
+  return { x: Math.round(point.x), y: Math.round(point.y) }
+}
+
+function getCurrentMousePosition(): MousePoint | null {
+  const robot = getRobot()
+  if (!robot) return null
+  return getRoundedPoint(robot.getMousePos())
+}
+
+function refreshRobotScreenMetrics(robot: any): void {
+  try {
+    robot?.screen?.updateMetrics?.()
+  } catch {
+    // Some RobotJS builds do not expose updateMetrics; the mouse route can continue without it.
+  }
+}
+
+// 原版 sightflow-desktop-agent 的贝塞尔曲线仿人滑动：RobotJS 直接移动到动作坐标。
 async function humanLikeMove(
   targetX: number,
   targetY: number,
@@ -60,18 +85,24 @@ async function humanLikeMove(
     token?: number | null
   } = {}
 ): Promise<boolean> {
+  if (!isInputActionActive(options.token)) return false
   const robot = getRobot()
-  if (!robot || !isInputActionActive(options.token)) return false
+  if (!robot) return false
 
   const { minSteps = 5, maxSteps = 15, baseDelay = 2 } = options
+  refreshRobotScreenMetrics(robot)
 
-  const startPos = robot.getMousePos()
-  const dx = targetX - startPos.x
-  const dy = targetY - startPos.y
+  const start = getCurrentMousePosition()
+  if (!start) return false
+
+  const startPos = getRoundedPoint(start)
+  const targetPos = getRoundedPoint({ x: targetX, y: targetY })
+  const dx = targetPos.x - startPos.x
+  const dy = targetPos.y - startPos.y
   const distance = Math.sqrt(dx * dx + dy * dy)
 
   if (distance < 1) {
-    robot.moveMouse(Math.round(targetX), Math.round(targetY))
+    robot.moveMouse(targetPos.x, targetPos.y)
     return true
   }
 
@@ -104,15 +135,20 @@ async function humanLikeMove(
 
     // 贝塞尔曲线公式计算
     const x =
-      mt3 * startPos.x + 3 * mt2 * easeT * ctrl1X + 3 * mt * easeT2 * ctrl2X + easeT3 * targetX
+      mt3 * startPos.x + 3 * mt2 * easeT * ctrl1X + 3 * mt * easeT2 * ctrl2X + easeT3 * targetPos.x
     const y =
-      mt3 * startPos.y + 3 * mt2 * easeT * ctrl1Y + 3 * mt * easeT2 * ctrl2Y + easeT3 * targetY
+      mt3 * startPos.y + 3 * mt2 * easeT * ctrl1Y + 3 * mt * easeT2 * ctrl2Y + easeT3 * targetPos.y
 
     // 加入随机细微抖动 (±1像素)
     const jitterX = i === steps ? 0 : (Math.random() - 0.5) * 2
     const jitterY = i === steps ? 0 : (Math.random() - 0.5) * 2
 
-    robot.moveMouse(Math.round(x + jitterX), Math.round(y + jitterY))
+    const nextPoint = {
+      x: Math.round(x + jitterX),
+      y: Math.round(y + jitterY)
+    }
+
+    robot.moveMouse(nextPoint.x, nextPoint.y)
 
     // 变频延迟，模拟人类微停顿
     let stepDelay = baseDelay + Math.random() * 2
@@ -124,181 +160,122 @@ async function humanLikeMove(
   return true
 }
 
-function getPointDistance(a: { x: number; y: number }, b: { x: number; y: number }): number {
-  return Math.hypot(a.x - b.x, a.y - b.y)
+function shouldLogPrimaryClick(source: string, clickCount: 1 | 2): boolean {
+  return source === 'target' || clickCount === 2
 }
 
 async function clickLeftButton(
   clickCount: 1 | 2 = 1,
   coordinates?: [number, number],
   token?: number | null
-): Promise<boolean> {
+): Promise<{
+  success: boolean
+  reason: Exclude<ClickActionReason, 'focus_failed'>
+  actualCursor?: MousePoint
+  distanceFromTarget?: number
+}> {
+  if (!isInputActionActive(token)) {
+    return { success: false, reason: 'cancelled' }
+  }
   const robot = getRobot()
-  if (!robot || !isInputActionActive(token)) return false
-
-  if (IS_WINDOWS && (await clickLeftButtonWithWin32(clickCount, coordinates, token))) {
-    return true
+  if (!robot) {
+    return { success: false, reason: 'robot_unavailable' }
   }
 
-  if (!isInputActionActive(token)) return false
-
+  let robotReady = true
+  let cursorBeforeClick: MousePoint | null = null
+  let actualCursor: MousePoint | undefined
+  let distanceFromTarget: number | undefined
   if (coordinates) {
     const [targetX, targetY] = coordinates
-    robot.moveMouse(Math.round(targetX), Math.round(targetY))
-    await randomDelayIn(35, 60)
+    const target = getRoundedPoint({ x: targetX, y: targetY })
+    const cursorBeforeMove = getCurrentMousePosition()
+    const moved = await humanLikeMove(target.x, target.y, { minSteps: 4, maxSteps: 10, baseDelay: 2, token })
+    if (!moved) {
+      return {
+        success: false,
+        reason: isInputActionActive(token) ? 'move_not_confirmed' : 'cancelled',
+        actualCursor: getCurrentMousePosition() || undefined
+      }
+    }
+    robot.moveMouse(target.x, target.y)
+    await randomDelayIn(25, 45)
 
-    const actual = robot.getMousePos()
-    const distance = getPointDistance(actual, {
-      x: Math.round(targetX),
-      y: Math.round(targetY)
-    })
+    const actual = getCurrentMousePosition()
+    actualCursor = actual || undefined
+    cursorBeforeClick = actual
+    const distance = actual ? getPointDistance(actual, target) : Number.POSITIVE_INFINITY
+    distanceFromTarget = Number.isFinite(distance) ? Number(distance.toFixed(2)) : undefined
     if (distance > 18) {
-      console.warn('[input-utils] RobotJS click target mismatch:', {
-        target: { x: Math.round(targetX), y: Math.round(targetY) },
+      robotReady = false
+      console.warn('[input-utils] 鼠标移动目标不匹配:', {
+        target,
+        cursorBeforeMove,
         actual,
+        route: 'robotjs-direct',
         distance: Number(distance.toFixed(2))
       })
-      return false
+    }
+
+    if (robotReady) {
+      console.log('[input-utils] 鼠标移动已确认:', {
+        target,
+        cursorBeforeMove,
+        cursor: actual,
+        route: 'robotjs-direct',
+        distance: Number(distance.toFixed(2))
+      })
     }
   }
 
-  for (let i = 0; i < clickCount; i += 1) {
-    if (!isInputActionActive(token)) return false
-    robot.mouseToggle('down', 'left')
-    await randomDelayIn(65, 95)
-    robot.mouseToggle('up', 'left')
-
-    if (i < clickCount - 1) {
-      await randomDelayIn(90, 130)
-    }
-  }
-
-  return true
-}
-
-async function clickLeftButtonWithWin32(
-  clickCount: 1 | 2,
-  coordinates?: [number, number],
-  token?: number | null
-): Promise<boolean> {
-  const robot = getRobot()
-  if (!robot || !isInputActionActive(token)) return false
-
-  const pos = robot.getMousePos()
-  const x = Math.round(coordinates?.[0] ?? pos.x)
-  const y = Math.round(coordinates?.[1] ?? pos.y)
-  const clicks = clickCount === 2 ? 2 : 1
-  const shouldMove = Boolean(coordinates)
-
-  const script = `
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class Win32Mouse {
-  public struct POINT { public int X; public int Y; }
-  [DllImport("user32.dll")]
-  public static extern bool SetProcessDPIAware();
-  [DllImport("user32.dll")]
-  public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
-  [DllImport("user32.dll", SetLastError=true)]
-  public static extern bool SetCursorPos(int X, int Y);
-  [DllImport("user32.dll")]
-  public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
-  [DllImport("user32.dll", SetLastError=true)]
-  public static extern bool GetCursorPos(out POINT point);
-}
-"@
-try { [void][Win32Mouse]::SetProcessDPIAware() } catch {}
-try { [void][Win32Mouse]::SetThreadDpiAwarenessContext([IntPtr](-4)) } catch {}
-$targetX = ${x}
-$targetY = ${y}
-$shouldMove = ${shouldMove ? '$true' : '$false'}
-$actual = New-Object Win32Mouse+POINT
-if ($shouldMove) {
-  $moveOk = [Win32Mouse]::SetCursorPos($targetX, $targetY)
-  $setCursorError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  Start-Sleep -Milliseconds 35
-  [void][Win32Mouse]::GetCursorPos([ref]$actual)
-  $distance = [Math]::Sqrt([Math]::Pow($actual.X - $targetX, 2) + [Math]::Pow($actual.Y - $targetY, 2))
-  $ready = ($moveOk -and $distance -le 18)
-} else {
-  # 作者：ZoStar：当前位置补点不调用 SetCursorPos，避免补点阶段产生任何鼠标移动。
-  Start-Sleep -Milliseconds 15
-  [void][Win32Mouse]::GetCursorPos([ref]$actual)
-  $targetX = $actual.X
-  $targetY = $actual.Y
-  $distance = 0
-  $moveOk = $true
-  $setCursorError = 0
-  $ready = $true
-}
-if ($ready) {
-  for ($i = 0; $i -lt ${clicks}; $i++) {
-    [Win32Mouse]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 85
-    [Win32Mouse]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-    if ($i -lt (${clicks} - 1)) {
-      Start-Sleep -Milliseconds 120
-    }
-  }
-}
-Write-Output "$ready,$($actual.X),$($actual.Y),$distance,$moveOk,$setCursorError"
-`
-
-  try {
-    const { stdout, stderr } = await execFileAsync(
-      'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-      {
-        timeout: 8000,
-        windowsHide: true,
-        maxBuffer: 1024 * 64
+  if (robotReady && isInputActionActive(token)) {
+    const clickSource = coordinates ? 'target' : 'cursor'
+    cursorBeforeClick = cursorBeforeClick || getCurrentMousePosition()
+    for (let i = 0; i < clickCount; i += 1) {
+      if (!isInputActionActive(token)) {
+        return {
+          success: false,
+          reason: 'cancelled',
+          actualCursor: getCurrentMousePosition() || actualCursor
+        }
       }
-    )
+      robot.mouseToggle('down', 'left')
+      await randomDelayIn(65, 95)
+      robot.mouseToggle('up', 'left')
 
-    if (!isInputActionActive(token)) return false
-
-    const stderrOutput = String(stderr || '').trim()
-    if (stderrOutput) {
-      console.warn('[input-utils] Win32 click stderr:', stderrOutput)
+      if (i < clickCount - 1) {
+        await randomDelayIn(90, 130)
+      }
     }
 
-    const stdoutText = String(stdout || '').trim()
-    const [
-      okText,
-      actualXText,
-      actualYText,
-      distanceText,
-      moveOkText,
-      setCursorErrorText
-    ] = stdoutText.split(',')
-    const clicked = okText.toLowerCase().includes('true')
-    console.log('[input-utils] Win32 click:', {
-      x,
-      y,
-      clickCount,
-      clicked,
-      source: coordinates ? 'target' : 'cursor',
-      cursorBefore: pos,
-      actualCursor: {
-        x: Number(actualXText),
-        y: Number(actualYText)
-      },
-      distance: Number(distanceText),
-      moveOk: String(moveOkText || '').toLowerCase().includes('true'),
-      setCursorError: Number(setCursorErrorText)
-    })
-    return clicked
-  } catch (error: any) {
-    console.warn('[input-utils] Win32 click failed，回退 RobotJS:', {
-      message: error?.message || String(error),
-      code: error?.code,
-      signal: error?.signal,
-      killed: error?.killed,
-      stdout: String(error?.stdout || '').trim(),
-      stderr: String(error?.stderr || '').trim()
-    })
-    return false
+    await randomDelayIn(45, 80)
+    if (shouldLogPrimaryClick(clickSource, clickCount)) {
+      const target = coordinates ? getRoundedPoint({ x: coordinates[0], y: coordinates[1] }) : null
+      const cursorAfterClick = getCurrentMousePosition()
+      actualCursor = cursorAfterClick || actualCursor
+      console.log('[input-utils] RobotJS click:', {
+        source: clickSource,
+        clickCount,
+        target,
+        route: 'robotjs-direct',
+        cursorBeforeClick,
+        cursorAfterClick
+      })
+    }
+
+    return {
+      success: true,
+      reason: 'clicked',
+      actualCursor,
+      distanceFromTarget
+    }
+  }
+
+  return {
+    success: false,
+    reason: robotReady ? 'click_not_issued' : 'move_not_confirmed',
+    actualCursor: getCurrentMousePosition() || actualCursor,
+    distanceFromTarget
   }
 }
 
@@ -384,6 +361,7 @@ const getWeChatInputPosition = (bounds: any, scaleFactor: number) => {
       inputY: baseInputY - Math.random() * 5
     }
   }
+
   const baseInputX = bounds.x + bounds.width - 250
   const baseInputY = bounds.y + bounds.height - 20
   return { inputX: baseInputX + (Math.random() - 0.5) * 20, inputY: baseInputY - Math.random() * 5 }
@@ -408,22 +386,14 @@ export async function sendReplyByCoordsAction(
     assertInputActionActive(token, 'sendReplyByCoordsAction:focus')
     if (!(await focusTargetWindow(appType, token))) return false
     console.log('[sendReplyByCoordsAction] 准备点击输入框', { x, y, textLength: text.length })
-    if (!(await humanLikeMove(x, y, { token }))) return false
-    await randomDelayIn(100, 200)
     assertInputActionActive(token, 'sendReplyByCoordsAction:click')
 
-    let clicked = await clickLeftButton(1, [x, y], token)
-    if (!clicked) {
-      console.warn('[sendReplyByCoordsAction] 输入框点击未确认，重新置前窗口后再试一次')
-      if (!(await focusTargetWindow(appType, token))) return false
-      if (!(await humanLikeMove(x, y, { minSteps: 3, maxSteps: 6, baseDelay: 1, token }))) {
-        return false
-      }
-      await randomDelayIn(80, 140)
-      clicked = await clickLeftButton(1, [x, y], token)
-    }
-    if (!clicked) {
-      throw new Error('输入框点击失败：鼠标未到达目标坐标或点击未生效')
+    const clickResult = await clickLeftButton(1, [x, y], token)
+    if (!clickResult.success) {
+      console.warn('[sendReplyByCoordsAction] 输入框点击未确认', clickResult)
+      throw new Error(
+        `输入框点击失败：${clickResult.reason}${clickResult.distanceFromTarget !== undefined ? `，distance=${clickResult.distanceFromTarget}` : ''}`
+      )
     }
     console.log('[sendReplyByCoordsAction] 输入框点击已确认')
     await randomDelayIn(200, 300)
@@ -483,11 +453,9 @@ async function focusChatInput(appType: AppType, token?: number | null): Promise<
   }
 
   if (!(await focusTargetWindow(appType, token))) return false
-  if (!(await humanLikeMove(inputPosition.inputX, inputPosition.inputY, { token }))) return false
-  await randomDelayIn(100, 200)
-  const clicked = await clickLeftButton(1, [inputPosition.inputX, inputPosition.inputY], token)
+  const clickResult = await clickLeftButton(1, [inputPosition.inputX, inputPosition.inputY], token)
   await randomDelayIn(200, 300)
-  return clicked && isInputActionActive(token)
+  return clickResult.success && isInputActionActive(token)
 }
 
 async function pasteClipboardWithPlatformShortcut(token?: number | null): Promise<void> {
@@ -660,62 +628,133 @@ export async function sendImageAction(
   }
 }
 
-export type ClickPolicy = 'single' | 'double'
-
-export function defaultClickPolicy(appType: AppType): ClickPolicy {
-  return appType === 'wechat' ? 'double' : 'single'
-}
-
-/**
- * 业务原子 3：点击红点区域激活未读消息（纯视觉路线）
- *
- * 参考 whatsapp-agent-demo 的 activeUnreadByClick：
- * - 微信场景：双击红点区域（单击只是展开，双击才会切换）
- * - 企业微信场景：单击即可
- */
-export async function activeUnreadByClickAction(
+async function performTargetedClickAction(
   coordinates: [number, number],
   appType: AppType,
-  options: { clickCount?: 1 | 2 } = {}
-): Promise<void> {
-  const token = createInputActionToken('activeUnreadByClickAction')
-  if (token === null) return
-
-  const robot = getRobot()
-  if (!robot) return
-
-  const [centerX, centerY] = coordinates
+  options: {
+    actionLabel: string
+    logLabel: string
+    clickCount?: 1 | 2
+    tokenLabel: string
+    completionDelayRange?: [number, number]
+  }
+): Promise<ClickActionResult> {
+  const token = createInputActionToken(options.tokenLabel)
+  const [x, y] = coordinates
   const clickCount = options.clickCount ?? 1
+  const target = { x: Math.round(x), y: Math.round(y) }
+  if (token === null) {
+    return {
+      success: false,
+      reason: 'cancelled',
+      label: options.actionLabel,
+      target,
+      focusConfirmed: false,
+      clickCount
+    }
+  }
 
-  console.log(`[activeUnreadByClick] ${clickCount === 1 ? '单击' : '双击'}红点`, {
-    centerX,
-    centerY,
+  if (!getRobot()) {
+    return {
+      success: false,
+      reason: 'robot_unavailable',
+      label: options.actionLabel,
+      target,
+      focusConfirmed: false,
+      clickCount
+    }
+  }
+
+  console.log(`[${options.logLabel}] 点击坐标`, {
+    label: options.actionLabel,
+    x: target.x,
+    y: target.y,
     appType,
     clickCount
   })
 
   const windowStateBefore = await getWechatWindowState(appType, { forceRefresh: true })
-  if (!(await focusTargetWindow(appType, token))) return
-
-  // 移动鼠标到红点中心
-  if (!(await humanLikeMove(centerX, centerY, { token }))) return
-
-  // 移动后的随机延迟（150-250ms）
-  await randomDelayIn(150, 250)
-  if (!isInputActionActive(token)) return
-
-  // 作者：ZoStar：每次真实点击后都复核 token，关闭引擎时立刻中断后续动作。
-  let clicked = await clickLeftButton(1, [centerX, centerY], token)
-  if (!clicked || !isInputActionActive(token)) return
-  if (clickCount === 2) {
-    await randomDelayIn(40, 60)
-    clicked = await clickLeftButton(1, [centerX, centerY], token)
-    if (!clicked || !isInputActionActive(token)) return
+  const focusConfirmed = await focusWechatWindow(appType)
+  if (!isInputActionActive(token)) {
+    return {
+      success: false,
+      reason: 'cancelled',
+      label: options.actionLabel,
+      target,
+      focusConfirmed: false,
+      clickCount
+    }
+  }
+  if (!focusConfirmed) {
+    console.warn('[input-utils] 置前微信窗口失败，继续尝试点击')
+  }
+  await randomDelayIn(260, 360)
+  if (!isInputActionActive(token)) {
+    return {
+      success: false,
+      reason: 'cancelled',
+      label: options.actionLabel,
+      target,
+      focusConfirmed,
+      clickCount
+    }
   }
 
-  if (!isInputActionActive(token)) return
-  await restoreWechatWindowAfterAction(appType, windowStateBefore, 'activeUnreadByClick')
-  if (!isInputActionActive(token)) return
+  await randomDelayIn(150, 250)
+  if (!isInputActionActive(token)) {
+    return {
+      success: false,
+      reason: 'cancelled',
+      label: options.actionLabel,
+      target,
+      focusConfirmed,
+      clickCount
+    }
+  }
+
+  const clickResult = await clickLeftButton(clickCount, [target.x, target.y], token)
+  const result: ClickActionResult = {
+    success: clickResult.success,
+    reason: clickResult.reason,
+    label: options.actionLabel,
+    target,
+    actualCursor: clickResult.actualCursor,
+    distanceFromTarget: clickResult.distanceFromTarget,
+    focusConfirmed,
+    clickCount
+  }
+
+  if (!clickResult.success || !isInputActionActive(token)) {
+    console.warn(`[${options.logLabel}] 点击未确认`, result)
+    return result
+  }
+
+  await restoreWechatWindowAfterAction(appType, windowStateBefore, options.actionLabel)
+  if (!isInputActionActive(token)) {
+    return {
+      ...result,
+      success: false,
+      reason: 'cancelled'
+    }
+  }
+  console.log(`[${options.logLabel}] 点击完成`, result)
+  const [delayMin, delayMax] = options.completionDelayRange ?? [120, 180]
+  await randomDelayIn(delayMin, delayMax)
+  return result
+}
+
+export async function clickAtAction(
+  coordinates: [number, number],
+  appType: AppType,
+  options: { clickCount?: 1 | 2; label?: string } = {}
+): Promise<ClickActionResult> {
+  return await performTargetedClickAction(coordinates, appType, {
+    actionLabel: options.label || 'configured-coordinate',
+    logLabel: 'clickAt',
+    clickCount: options.clickCount,
+    tokenLabel: 'clickAtAction',
+    completionDelayRange: [120, 180]
+  })
 }
 
 /**
@@ -728,47 +767,18 @@ export async function clickUnreadContactAction(
   appType: AppType,
   options: { clickCount?: 1 | 2 } = {}
 ): Promise<void> {
-  const token = createInputActionToken('clickUnreadContactAction')
-  if (token === null) return
-
-  const robot = getRobot()
-  if (!robot) return
-
-  const [firstContactX, firstContactY] = coordinates
-  const clickCount = options.clickCount ?? 1
-  console.log('[clickUnreadContact] 点击联系人', {
-    firstContactX,
-    firstContactY,
-    appType,
-    clickCount
+  await performTargetedClickAction(coordinates, appType, {
+    actionLabel: 'clickUnreadContact',
+    logLabel: 'clickUnreadContact',
+    clickCount: options.clickCount,
+    tokenLabel: 'clickUnreadContactAction',
+    completionDelayRange: [150, 250]
   })
-
-  const windowStateBefore = await getWechatWindowState(appType, { forceRefresh: true })
-  if (!(await focusTargetWindow(appType, token))) return
-
-  // 移动鼠标到联系人位置
-  if (!(await humanLikeMove(firstContactX, firstContactY, { token }))) return
-  await randomDelayIn(150, 250)
-  if (!isInputActionActive(token)) return
-
-  // 作者：ZoStar：点击失败或引擎已停止时不再恢复窗口/补第二次点击，避免关闭后仍移动鼠标。
-  let clicked = await clickLeftButton(1, [firstContactX, firstContactY], token)
-  if (!clicked || !isInputActionActive(token)) return
-  if (clickCount === 2) {
-    await randomDelayIn(260, 360)
-    clicked = await clickLeftButton(1, [firstContactX, firstContactY], token)
-    if (!clicked || !isInputActionActive(token)) return
-  }
-  if (!isInputActionActive(token)) return
-  await restoreWechatWindowAfterAction(appType, windowStateBefore, 'clickUnreadContact')
-  if (!isInputActionActive(token)) return
-  console.log('[clickUnreadContact] 点击完成')
-  await randomDelayIn(150, 250)
 }
 
 /**
  * 在当前鼠标位置补点一次。
- * 作者：ZoStar：用于会话切换确认失败后的补点，不重新规划坐标、不移动鼠标，避免二次点击落到新的会话行。
+ * 用于会话切换确认失败后的补点，不重新规划坐标、不移动鼠标，避免二次点击落到新的会话行。
  */
 export async function clickCurrentPositionAction(
   appType: AppType,
@@ -781,7 +791,8 @@ export async function clickCurrentPositionAction(
   if (!robot) return
 
   const clickCount = options.clickCount ?? 1
-  const current = robot.getMousePos()
+  const current = getCurrentMousePosition()
+  if (!current) return
   console.log('[clickCurrentPosition] 保持当前鼠标位置补点', {
     x: current.x,
     y: current.y,
@@ -789,9 +800,9 @@ export async function clickCurrentPositionAction(
     clickCount
   })
 
-  // 作者：ZoStar：不传 coordinates，clickLeftButton 会直接使用当前鼠标位置。
-  const clicked = await clickLeftButton(clickCount, undefined, token)
-  if (!clicked || !isInputActionActive(token)) return
+  // 不传 coordinates，clickLeftButton 会直接使用当前鼠标位置。
+  const clickResult = await clickLeftButton(clickCount, undefined, token)
+  if (!clickResult.success || !isInputActionActive(token)) return
 
   await randomDelayIn(120, 180)
 }

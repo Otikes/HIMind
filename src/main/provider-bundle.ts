@@ -11,6 +11,7 @@ import {
 import { ProviderAdapter, ProviderEvent, ProviderInput } from '../core/session-types'
 
 export const BUNDLED_CHAT_PROVIDER_ID = 'bundled-chat-provider'
+const SAFE_PATH_SEGMENT_PATTERN = /^[a-zA-Z0-9._-]+$/
 
 /**
  * 默认捆绑聊天 provider 的资源目录。
@@ -82,7 +83,9 @@ interface ProviderBundleModule {
           run(input: ProviderInput): AsyncIterable<ProviderEvent>
         }
       }
-    | ((context: ProviderBundleContext) => { run(input: ProviderInput): AsyncIterable<ProviderEvent> })
+    | ((context: ProviderBundleContext) => {
+        run(input: ProviderInput): AsyncIterable<ProviderEvent>
+      })
 }
 
 export interface ProviderBundleContext {
@@ -145,7 +148,7 @@ export async function installProviderFromUrl(manifestUrl: string): Promise<Provi
   const entryContent = await readUrlText(entryUrl)
   const installDir = getProviderInstallDir(manifest.id, manifest.version)
   const manifestFile = path.join(installDir, 'manifest.json')
-  const entryFile = path.join(installDir, path.basename(manifest.entry))
+  const entryFile = path.join(installDir, getSafeEntryFileName(manifest.entry))
 
   await mkdir(installDir, { recursive: true })
   await writeFile(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
@@ -322,7 +325,10 @@ export async function loadInstalledProvider(
   }
 }
 
-async function loadProviderBundleModule(entryFile: string, manifest: ProviderBundleManifest): Promise<ProviderBundleModule> {
+async function loadProviderBundleModule(
+  entryFile: string,
+  manifest: ProviderBundleManifest
+): Promise<ProviderBundleModule> {
   if (shouldUseEsmLoader(manifest, entryFile)) {
     // ESM has no writable require cache, so append a query string to force a fresh module instance.
     const entryUrl = pathToFileURL(entryFile)
@@ -336,9 +342,7 @@ async function loadProviderBundleModule(entryFile: string, manifest: ProviderBun
   return runtimeRequire(resolvedEntry) as ProviderBundleModule
 }
 
-function resolveCreateProvider(
-  loaded: ProviderBundleModule
-):
+function resolveCreateProvider(loaded: ProviderBundleModule):
   | ((context: ProviderBundleContext) => {
       run(input: ProviderInput): AsyncIterable<ProviderEvent>
     })
@@ -347,7 +351,11 @@ function resolveCreateProvider(
     return loaded.createProvider
   }
 
-  if (loaded.default && typeof loaded.default === 'object' && typeof loaded.default.createProvider === 'function') {
+  if (
+    loaded.default &&
+    typeof loaded.default === 'object' &&
+    typeof loaded.default.createProvider === 'function'
+  ) {
     return loaded.default.createProvider
   }
 
@@ -385,24 +393,43 @@ function validateManifest(input: any): ProviderBundleManifest {
   if (typeof input.id !== 'string' || !input.id.trim()) {
     throw new Error('Manifest 缺少有效 id')
   }
+  if (!isSafePathSegment(input.id)) {
+    throw new Error('Manifest id 只能包含字母、数字、点、下划线或连字符')
+  }
   if (typeof input.name !== 'string' || !input.name.trim()) {
     throw new Error('Manifest 缺少有效 name')
   }
   if (typeof input.version !== 'string' || !input.version.trim()) {
     throw new Error('Manifest 缺少有效 version')
   }
+  if (!isSafePathSegment(input.version)) {
+    throw new Error('Manifest version 只能包含字母、数字、点、下划线或连字符')
+  }
   if (typeof input.entry !== 'string' || !input.entry.trim()) {
     throw new Error('Manifest 缺少有效 entry')
   }
-  if (input.moduleType !== undefined && input.moduleType !== 'module' && input.moduleType !== 'commonjs') {
+  getSafeEntryFileName(input.entry)
+  if (
+    input.moduleType !== undefined &&
+    input.moduleType !== 'module' &&
+    input.moduleType !== 'commonjs'
+  ) {
     throw new Error('Manifest moduleType 仅支持 "module" 或 "commonjs"')
   }
-  if (!Array.isArray(input.capabilities) || input.capabilities.length !== 1 || input.capabilities[0] !== 'chat') {
+  if (
+    !Array.isArray(input.capabilities) ||
+    input.capabilities.length !== 1 ||
+    input.capabilities[0] !== 'chat'
+  ) {
     throw new Error('Manifest capabilities 仅支持 ["chat"]')
   }
 
   const configSchema = input.configSchema
-  if (!configSchema || configSchema.type !== 'object' || typeof configSchema.properties !== 'object') {
+  if (
+    !configSchema ||
+    configSchema.type !== 'object' ||
+    typeof configSchema.properties !== 'object'
+  ) {
     throw new Error('Manifest 缺少有效 configSchema')
   }
 
@@ -417,7 +444,10 @@ function validateManifest(input: any): ProviderBundleManifest {
       throw new Error(`字段 ${key} 缺少 title`)
     }
     if (field.type === 'select') {
-      if (!Array.isArray(field.enum) || field.enum.some((value: unknown) => typeof value !== 'string')) {
+      if (
+        !Array.isArray(field.enum) ||
+        field.enum.some((value: unknown) => typeof value !== 'string')
+      ) {
         throw new Error(`字段 ${key} 的 enum 无效`)
       }
     }
@@ -445,6 +475,19 @@ function validateManifest(input: any): ProviderBundleManifest {
 
 function getProviderInstallDir(id: string, version: string): string {
   return path.join(getDataRootInfo().providersDirectory, id, version)
+}
+
+function isSafePathSegment(value: string): boolean {
+  return SAFE_PATH_SEGMENT_PATTERN.test(value)
+}
+
+function getSafeEntryFileName(entry: string): string {
+  const fileName = path.basename(String(entry || '').replace(/\\/g, '/'))
+  if (!fileName || fileName === '.' || fileName === '..' || !isSafePathSegment(fileName)) {
+    throw new Error('Manifest entry 必须是安全的文件名')
+  }
+
+  return fileName
 }
 
 async function readUrlText(targetUrl: string): Promise<string> {

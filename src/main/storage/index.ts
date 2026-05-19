@@ -8,7 +8,7 @@ import { loadLegacySettings } from './legacy-settings'
 import { RuntimeHistoryStore } from './runtime-history-store'
 import { WindowStateStore } from './window-state-store'
 
-const LEGACY_SQLITE_FILE_NAME = 'sightflow.sqlite'
+const LEGACY_SQLITE_FILE_NAMES = ['zostar-flux.sqlite', 'sightflow.sqlite'] as const
 
 export class AppStorage {
   readonly settings: AppSettingsStore
@@ -39,7 +39,12 @@ export class AppStorage {
 export function createAppStorage(databaseDirectory: string): AppStorage {
   const sqlite = new SqliteDatabase(databaseDirectory)
   const storage = new AppStorage(sqlite)
-  storage.initialize()
+  try {
+    storage.initialize()
+  } catch (error) {
+    sqlite.close()
+    throw error
+  }
   return storage
 }
 
@@ -48,45 +53,53 @@ function hydrateLegacySqliteIfNeeded(
   settingsStore: AppSettingsStore,
   targetDatabasePath: string
 ): void {
-  const legacyDatabasePath = path.join(path.dirname(targetDatabasePath), LEGACY_SQLITE_FILE_NAME)
-  if (!existsSync(legacyDatabasePath) || samePath(legacyDatabasePath, targetDatabasePath)) {
-    return
-  }
-
   const currentSettings = settingsStore.readExisting()
   if (currentSettings && hasMeaningfulSettings(currentSettings)) {
     return
   }
 
-  let legacyDb: DatabaseSync | null = null
+  const storageDirectory = path.dirname(targetDatabasePath)
+  const legacyDatabasePaths = LEGACY_SQLITE_FILE_NAMES.map((fileName) =>
+    path.join(storageDirectory, fileName)
+  ).filter((candidatePath) => {
+    return existsSync(candidatePath) && !samePath(candidatePath, targetDatabasePath)
+  })
 
-  try {
-    legacyDb = new DatabaseSync(legacyDatabasePath)
-    const legacySettings = readSettingsFromDatabase(legacyDb)
-    if (!legacySettings || !hasMeaningfulSettings(legacySettings)) {
-      return
-    }
+  for (const legacyDatabasePath of legacyDatabasePaths) {
+    let legacyDb: DatabaseSync | null = null
 
-    const dataRootDirectory = path.dirname(path.dirname(targetDatabasePath))
-    settingsStore.replaceAll({
-      ...legacySettings,
-      general: {
-        ...legacySettings.general,
-        dataRootDirectory
+    try {
+      legacyDb = new DatabaseSync(legacyDatabasePath)
+      const legacySettings = readSettingsFromDatabase(legacyDb)
+      if (!legacySettings || !hasMeaningfulSettings(legacySettings)) {
+        continue
       }
-    })
 
-    const targetRuntimeLogCount = countRows(targetDb, 'runtime_logs')
-    const targetRuntimeSessionCount = countRows(targetDb, 'runtime_sessions')
-    if (targetRuntimeLogCount === 0 && targetRuntimeSessionCount === 0) {
-      importRuntimeHistory(legacyDb, targetDb)
+      const dataRootDirectory = path.dirname(path.dirname(targetDatabasePath))
+      settingsStore.replaceAll({
+        ...legacySettings,
+        general: {
+          ...legacySettings.general,
+          dataRootDirectory
+        }
+      })
+
+      const targetRuntimeLogCount = countRows(targetDb, 'runtime_logs')
+      const targetRuntimeSessionCount = countRows(targetDb, 'runtime_sessions')
+      if (targetRuntimeLogCount === 0 && targetRuntimeSessionCount === 0) {
+        importRuntimeHistory(legacyDb, targetDb)
+      }
+
+      console.log(`[Storage] 已从旧版 SQLite 自动迁移配置: ${legacyDatabasePath}`)
+      return
+    } catch (error) {
+      console.warn(
+        `[Storage] 自动迁移旧版 SQLite 配置失败，将尝试其他候选库: ${legacyDatabasePath}`,
+        error
+      )
+    } finally {
+      legacyDb?.close()
     }
-
-    console.log(`[Storage] 已从旧版 SQLite 自动迁移配置: ${legacyDatabasePath}`)
-  } catch (error) {
-    console.warn('[Storage] 自动迁移旧版 SQLite 配置失败，将继续使用当前配置。', error)
-  } finally {
-    legacyDb?.close()
   }
 }
 
@@ -111,6 +124,10 @@ function syncConfiguredDataRoot(settingsStore: AppSettingsStore, targetDatabaseP
 }
 
 function readSettingsFromDatabase(db: DatabaseSync): AppSettings | null {
+  if (!tableExists(db, 'app_settings')) {
+    return null
+  }
+
   const row = db.prepare('SELECT payload_json FROM app_settings WHERE id = 1').get() as
     | { payload_json?: string }
     | undefined
@@ -138,6 +155,10 @@ function hasMeaningfulSettings(settings: AppSettings): boolean {
 }
 
 function importRuntimeHistory(sourceDb: DatabaseSync, targetDb: DatabaseSync): void {
+  if (!tableExists(sourceDb, 'runtime_sessions') || !tableExists(sourceDb, 'runtime_logs')) {
+    return
+  }
+
   const sessions = sourceDb
     .prepare(
       'SELECT id, app_type, status, started_at, updated_at, stopped_at, stop_reason, state_json FROM runtime_sessions'
@@ -153,8 +174,13 @@ function importRuntimeHistory(sourceDb: DatabaseSync, targetDb: DatabaseSync): v
     state_json: string
   }>
 
+  const logScopeSelect = columnExists(sourceDb, 'runtime_logs', 'scope')
+    ? 'scope'
+    : "'runtime' AS scope"
   const logs = sourceDb
-    .prepare('SELECT id, session_id, type, scope, content, created_at FROM runtime_logs')
+    .prepare(
+      `SELECT id, session_id, type, ${logScopeSelect}, content, created_at FROM runtime_logs`
+    )
     .all() as Array<{
     id: number
     session_id: string | null
@@ -211,5 +237,22 @@ function countRows(db: DatabaseSync, tableName: 'runtime_logs' | 'runtime_sessio
 }
 
 function samePath(left: string, right: string): boolean {
-  return path.resolve(left) === path.resolve(right)
+  return normalizePathForComparison(left) === normalizePathForComparison(right)
+}
+
+function normalizePathForComparison(targetPath: string): string {
+  const resolved = path.resolve(targetPath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function tableExists(db: DatabaseSync, tableName: string): boolean {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(tableName) as { name?: string } | undefined
+  return row?.name === tableName
+}
+
+function columnExists(db: DatabaseSync, tableName: string, columnName: string): boolean {
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string }>
+  return rows.some((row) => row.name === columnName)
 }

@@ -1,10 +1,10 @@
 {
-  "name": "zostar-flux",
+  "name": "himind",
   "version": "1.0.0",
-  "description": "ZoStar-Flux - Desktop conversational agent powered by Electron and vision-language models",
+  "description": "HIMind - Desktop conversational agent powered by Electron and vision-language models",
   "main": "./out/main/index.js",
-  "author": "ZoStar-Flux contributors",
-  "homepage": "https://codeup.aliyun.com/69a58dd64a29923eb360c866/Agent/ZoStar-Flux",
+  "author": "HIMind contributors",
+  "homepage": "https://github.com/Otikes/HIMind",
   "license": "AGPL-3.0-only",
   "scripts": {
     "format": "prettier --write .",

@@ -1,6 +1,8 @@
 import { type JSX, useCallback, useEffect, useMemo, useState } from 'react'
 import { t } from './i18n'
 import { RuntimeLogPanel } from './RuntimeLogPanel'
+import CursorPositionBadge from './CursorPositionBadge'
+import { useCursorPosition } from './useCursorPosition'
 import {
   deriveAgentActivity,
   formatLogTime,
@@ -58,6 +60,7 @@ function FloatingLogApp(): JSX.Element {
   const [activeLogTab, setActiveLogTab] = useState<LogPanelTab>('runtime')
   const [screenshotLog, setScreenshotLog] = useState<ScreenshotComparisonLog | null>(null)
   const [engineAction, setEngineAction] = useState<'starting' | 'stopping' | null>(null)
+  const cursorPosition = useCursorPosition()
 
   const addLog = useCallback(
     (entry: {
@@ -207,7 +210,10 @@ function FloatingLogApp(): JSX.Element {
         <div className="floating-log-toolbar-head">
           <div className="floating-log-title-block">
             <div className="floating-log-title-row">
-              <span className="floating-log-eyebrow">{t('floatingLog.title')}</span>
+              <CursorPositionBadge
+                position={cursorPosition}
+                className="cursor-position-badge-floating"
+              />
               <div className={`control-status-chip floating-log-status-chip ${combinedStatus.tone}`}>
                 <span className={`status-dot ${status}`} />
                 <span className="status-text">{combinedStatus.label}</span>

@@ -4,7 +4,7 @@ export async function runSwitchTest() {
   console.log('[Test] Running visual unread switch test...')
   const device = new RPADevice()
   device.setAppType('wechat')
-  
+
   // 1. 检测未读
   const unreadResult = await device.hasUnreadMessage()
   if (!unreadResult.hasUnread || !unreadResult.chatEntranceArea) {
@@ -14,8 +14,11 @@ export async function runSwitchTest() {
 
   console.log('✅ 检测到未读，点击红点...')
 
-  // 2. 点击红点
-  await device.activeUnreadByClick(unreadResult.chatEntranceArea.coordinates)
+  // 2. 点击检测到的入口点
+  await device.clickAt(
+    unreadResult.chatEntranceArea.coordinates[0],
+    unreadResult.chatEntranceArea.coordinates[1]
+  )
 
   // 3. 细检测联系人
   const contactResult = await device.isChatContactUnread()

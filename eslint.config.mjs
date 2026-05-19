@@ -8,10 +8,14 @@ import eslintPluginReactRefresh from 'eslint-plugin-react-refresh'
 export default defineConfig(
   {
     ignores: [
-      '**/node_modules',
-      '**/dist',
-      '**/out',
-      '**/output',
+      '**/node_modules/**',
+      '**/dist/**',
+      '**/out/**',
+      '**/output/**',
+      '**/HIMind-data/**',
+      '**/.claude/**',
+      '**/.codex/**',
+      '**/.playwright-cli/**',
       'resources/providers/**/provider.bundle.js'
     ]
   },
